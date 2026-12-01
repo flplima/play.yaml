@@ -1,4 +1,7 @@
-import { Repeat } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { Gauge, Repeat } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Toggle } from '@/components/ui/toggle';
 import { cn } from '@/lib/utils';
@@ -77,5 +80,31 @@ export default function PracticeControls(p: Props) {
         {field('to', p.to)}
       </div>
     </div>
+  );
+}
+
+/**
+ * The desktop header's door to the practice controls: one button, so the
+ * header stays one row, that says what is on (a speed, a loop) at a glance.
+ */
+export function PracticeMenu(p: { speed: number; loopOn: boolean; from: number; to: number; children: ReactNode }) {
+  const active = [p.speed !== 1 ? label(p.speed) : '', p.loopOn ? `bars ${p.from}–${p.to}` : ''].filter(Boolean);
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          variant={active.length ? 'secondary' : undefined}
+          aria-label="Practice"
+          title="Practice: playback speed and a loop over chosen bars"
+          className={cn(active.length && 'text-primary')}
+        >
+          <Gauge />
+          <span className={cn(!active.length && 'max-lg:hidden')}>{active.length ? active.join(' · ') : 'Practice'}</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-auto p-3">
+        {p.children}
+      </PopoverContent>
+    </Popover>
   );
 }

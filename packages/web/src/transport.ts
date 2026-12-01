@@ -21,11 +21,26 @@ export function stepBar(beat: number, delta: number, measureBeats: number, lengt
   return Math.min(last, Math.max(0, bar)) * measure;
 }
 
+/**
+ * A loop over bars `from` to `to` (1-based, inclusive) as a beat window, kept
+ * inside the song; undefined when nothing is left of it (a score shortened
+ * under the range).
+ */
+export function barsToBeats(
+  range: { from: number; to: number },
+  measureBeats: number,
+  lengthBeats: number,
+): { from: number; to: number } | undefined {
+  const from = (Math.max(1, range.from) - 1) * measureBeats;
+  const to = Math.min(Math.max(range.from, range.to) * measureBeats, lengthBeats);
+  return from < to ? { from, to } : undefined;
+}
+
 /** Elements that own every key: typing, menus, the song picker. */
 const OWNS_KEYS =
   'input, textarea, select, [contenteditable], .cm-editor, [role=menu], [role=listbox], [role=dialog], [role=combobox]';
-/** Elements that own the arrows only: sliders, tabs and radio groups move with them. */
-const OWNS_ARROWS = '[role=slider], [role=tab], [role=radio]';
+/** Elements that own the arrows only: a slider moves with them. (A tab or radio group gives them up: stepping bars wins.) */
+const OWNS_ARROWS = '[role=slider]';
 
 /** True when a key press is aimed at something that needs it for itself. */
 export function keyBelongsToTarget(target: EventTarget | null, arrow = false): boolean {

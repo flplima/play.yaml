@@ -40,7 +40,7 @@ import { Separator } from '@/components/ui/separator';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { playSong, PlaybackHandle } from './player';
-import PracticeControls from './PracticeControls';
+import PracticeControls, { PracticeMenu } from './PracticeControls';
 import { snapToBar, stepBar } from './transport';
 import { useTransportKeys } from './useTransportKeys';
 import { loadRoutes, routeKey, saveRoutes, MidiRoute, RouteMap } from './routes';
@@ -379,8 +379,12 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [saveFile]);
 
+  // A second Play (a double tap, a key and a click) while the first is still loading would start a
+  // second run from the top and leave the first one playing, unreachable.
+  const starting = useRef(false);
   const play = async () => {
-    if (!song) return;
+    if (!song || starting.current) return;
+    starting.current = true;
     const from = startBeat.current; // stop() forgets it
     stop();
 
@@ -402,9 +406,11 @@ export default function App() {
           ),
       });
     } catch (err) {
+      starting.current = false;
       setStatus(`Could not start playback: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
+    starting.current = false;
     playback.current = handle;
     setPlaying(true);
     setPaused(false);
@@ -662,9 +668,9 @@ export default function App() {
         />
 
         <Hint label={canOpenFiles ? 'Open a .play.yaml file from disk' : 'Open a .play.yaml file (Save downloads a copy)'}>
-          <Button onClick={() => void openFile()}>
+          <Button onClick={() => void openFile()} aria-label="Open a file">
             <FolderOpen />
-            Open…
+            <span className="max-lg:hidden">Open…</span>
           </Button>
         </Hint>
 
@@ -685,7 +691,9 @@ export default function App() {
 
         <div className="flex-1" />
 
-        {practice(false)}
+        <PracticeMenu speed={speed} loopOn={loopOn} from={rangeFrom} to={rangeTo}>
+          {practice(false)}
+        </PracticeMenu>
 
         <Hint label={playing ? 'Stop (Space pauses)' : 'Play from the start or from the bar you clicked (Space)'}>
           <Button
@@ -700,9 +708,10 @@ export default function App() {
           </Button>
         </Hint>
         {playing && (
-          <Hint label={paused ? 'Resume (Space). Shift+Space restarts, ← → step a bar' : 'Pause (Space). Shift+Space restarts, ← → step a bar'}>
-            <Button size="icon" variant="secondary" aria-label={paused ? 'Resume' : 'Pause'} onClick={togglePlay}>
+          <Hint label={paused ? 'Resume playback (Space). Shift+Space restarts, ← → step a bar' : 'Pause playback (Space). Shift+Space restarts, ← → step a bar'}>
+            <Button variant="secondary" size="lg" aria-label={paused ? 'Resume' : 'Pause'} onClick={togglePlay}>
               {paused ? <Play className="fill-current" /> : <Pause className="fill-current" />}
+              {paused ? 'Resume' : 'Pause'}
             </Button>
           </Hint>
         )}
@@ -712,7 +721,7 @@ export default function App() {
             <DropdownMenuTrigger asChild>
               <Button disabled={!text} aria-label="Download">
                 <Download />
-                {rendering ? 'Rendering…' : makingPdf ? 'Engraving…' : 'Download'}
+                <span className="max-lg:hidden">{rendering ? 'Rendering…' : makingPdf ? 'Engraving…' : 'Download'}</span>
                 <ChevronDown className="opacity-50" />
               </Button>
             </DropdownMenuTrigger>
@@ -738,17 +747,17 @@ export default function App() {
         </DropdownMenu>
 
         <Hint label="Copy a link that carries this whole score in the URL — no server involved">
-          <Button onClick={() => void shareLink()} disabled={!text}>
+          <Button onClick={() => void shareLink()} disabled={!text} aria-label="Share">
             <Link2 />
-            Share
+            <span className="max-lg:hidden">Share</span>
           </Button>
         </Hint>
 
         <Hint label="The source, the docs and the format reference">
           <Button asChild variant="ghost">
-            <a href="https://github.com/flplima/play.yaml" target="_blank" rel="noreferrer">
+            <a href="https://github.com/flplima/play.yaml" target="_blank" rel="noreferrer" aria-label="GitHub">
               <GithubMark />
-              GitHub
+              <span className="max-lg:hidden">GitHub</span>
             </a>
           </Button>
         </Hint>
