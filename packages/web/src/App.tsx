@@ -1,11 +1,12 @@
 import { ReactElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
+import { linter, lintGutter } from '@codemirror/lint';
 import { yaml } from '@codemirror/lang-yaml';
 import type { EditorView } from '@codemirror/view';
-import { parseYaml, compileDoc, CompiledSong, encodeMidi } from '@play.yaml/core';
+import { parseYamlWithSource, compileDoc, errorDiagnostic, CompiledSong, encodeMidi } from '@play.yaml/core';
+import type { Diagnostic } from '@play.yaml/core';
 import {
   ChevronDown,
-  CircleX,
   Download,
   FileMusic,
   FileText,
@@ -17,7 +18,6 @@ import {
   Play,
   Save,
   Square,
-  TriangleAlert,
 } from 'lucide-react';
 import { DEFAULT_CONTENT, DEFAULT_EXAMPLE, EXAMPLES, LISTED_EXAMPLES, loadExample } from './examples';
 import SongPicker, { SongSheet } from './SongPicker';
@@ -27,7 +27,6 @@ import ScoreView from './ScoreView';
 import OutputPanel, { OutputMode } from './OutputPanel';
 import RoutingPanel, { SampleEntry } from './RoutingPanel';
 import TrackMonitor from './TrackMonitor';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import {
@@ -46,7 +45,9 @@ import { useTransportKeys } from './useTransportKeys';
 import { loadRoutes, routeKey, saveRoutes, MidiRoute, RouteMap } from './routes';
 import { encodeMp3, renderSong } from './render';
 import { renderScore, scoreXml } from './score';
-import { buildNoteSpans, NoteSpan } from './noteSpans';
+import { buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
+import { revealRange, showDiagnostics } from './diagnostics';
+import DiagnosticsStatus from './DiagnosticsStatus';
 import { playingNoteExtension, setPlayhead, setPlayingNotes } from './highlight';
 import { PageTurner } from './pageTurn';
 import FollowButton from './FollowButton';
@@ -61,17 +62,23 @@ import { PhoneHeader, PhoneTabBar, PlayerBar, SymbolBar, type MainTab } from './
 import SoundSheet from './SoundSheet';
 import MoreSheet from './MoreSheet';
 
+/** Stable, so the editor is not reconfigured on every render (that would drop the lint state). `linter(null)` is the state `setDiagnostics` writes to. */
+const editorExtensions = [yaml(), playingNoteExtension, linter(null), lintGutter()];
+
 type Source =
   | { kind: 'example'; name: string }
   /** No handle where the browser can't write files back (iOS, Firefox): Save downloads it. */
   | { kind: 'file'; name: string; handle: FileSystemFileHandle | null }
   | { kind: 'shared' };
 
-function compile(text: string): { song: CompiledSong | null; error: string | null } {
+/** One parse with the source table, one compile: errors and warnings come back with their ranges. */
+function compile(text: string): { song: CompiledSong | null; diagnostics: Diagnostic[] } {
   try {
-    return { song: compileDoc(parseYaml(text)), error: null };
+    const { doc, source } = parseYamlWithSource(text);
+    const song = compileDoc(doc, { source });
+    return { song, diagnostics: song.diagnostics ?? song.warnings.map((message) => ({ severity: 'warning' as const, message })) };
   } catch (err) {
-    return { song: null, error: err instanceof Error ? err.message : String(err) };
+    return { song: null, diagnostics: [errorDiagnostic(err)] };
   }
 }
 
@@ -196,7 +203,27 @@ export default function App() {
     playback.current?.setVolume(clamped / 100);
   };
 
-  const { song, error } = useMemo(() => compile(text), [text]);
+  const { song, diagnostics } = useMemo(() => compile(text), [text]);
+  useEffect(() => {
+    if (editorView.current) showDiagnostics(editorView.current, diagnostics);
+  }, [diagnostics]);
+
+  /** Select a range of the text, on the Editor tab. */
+  const revealText = (from: number, to: number) => {
+    setMainTab('editor');
+    // The tab is hidden until React has shown it: scrolling a hidden editor measures nothing.
+    window.setTimeout(() => {
+      if (editorView.current) revealRange(editorView.current, from, to, !phone);
+    }, 60);
+  };
+  const revealDiagnostic = (d: Diagnostic) => {
+    if (d.range) revealText(d.range.start.offset, Math.max(d.range.end.offset, d.range.start.offset));
+  };
+  /** A note clicked in the roll or the score: its token in the text. */
+  const revealNote = (pick: NotePick) => {
+    const span = findNoteSpan(buildNoteSpans(text), pick);
+    if (span) revealText(span.from, span.to);
+  };
   // The side panel keeps showing the last score that compiled while an edit is mid-way.
   const [lastGoodSong, setLastGoodSong] = useState<CompiledSong | null>(null);
   useEffect(() => {
@@ -817,49 +844,31 @@ export default function App() {
                 editorView.current = view;
                 pageTurner.current?.destroy();
                 pageTurner.current = new PageTurner(view, () => setEditorFollowing(false));
+                showDiagnostics(view, diagnostics);
               }}
               theme={gruvboxEditorTheme}
               height="100%"
               style={{ height: '100%' }}
-              extensions={[yaml(), playingNoteExtension]}
+              extensions={editorExtensions}
               onUpdate={(update) => {
                 if (update.focusChanged) setEditorFocused(update.view.hasFocus);
               }}
             />
           </TabsContent>
           <TabsContent value="roll" forceMount className="min-h-0 data-[state=inactive]:hidden">
-            <PianoRoll song={song} currentBeat={currentBeat} onSeek={seekTo} />
+            <PianoRoll song={song} currentBeat={currentBeat} onSeek={seekTo} onNote={revealNote} />
           </TabsContent>
           <TabsContent value="harmony" forceMount className="min-h-0 data-[state=inactive]:hidden">
             <HarmonyView song={song} currentBeat={currentBeat} compact={phone} onSeek={seekTo} />
           </TabsContent>
           <TabsContent value="score" forceMount className="min-h-0 data-[state=inactive]:hidden">
-            <ScoreView text={text} visible={mainTab === 'score'} playing={playing} currentBeat={currentBeat} />
+            <ScoreView text={text} visible={mainTab === 'score'} playing={playing} currentBeat={currentBeat} onNote={revealNote} />
           </TabsContent>
 
         {/* Compile errors, warnings and the last action's status, only when there is one. */}
-        {(error || song?.warnings?.length || status) && (
+        {(diagnostics.length > 0 || status) && (
           <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex flex-col items-start gap-1.5">
-            {error && (
-              <Alert variant="destructive" className="pointer-events-auto max-h-32 w-auto max-w-full overflow-auto py-2 text-xs">
-                <CircleX />
-                <AlertDescription className="text-xs text-destructive">{error}</AlertDescription>
-              </Alert>
-            )}
-            {/* A score with unreadable tokens still plays: they just went silent.
-                Say which bar, so a mistyped mark is visible instead of just heard. */}
-            {!error && song?.warnings?.length ? (
-              <Alert
-                className="pointer-events-auto w-auto max-w-full py-2 text-xs text-warning"
-                title={song.warnings.join('\n')}
-              >
-                <TriangleAlert />
-                <AlertDescription className="text-xs text-warning">
-                  {song.warnings[0]}
-                  {song.warnings.length > 1 ? ` (+${song.warnings.length - 1} more)` : ''}
-                </AlertDescription>
-              </Alert>
-            ) : null}
+            <DiagnosticsStatus diagnostics={diagnostics} onReveal={revealDiagnostic} />
             {status && (
               <span className="pointer-events-auto max-w-full truncate rounded-md border border-border bg-card px-2.5 py-1 text-xs text-muted-foreground">
                 {status}

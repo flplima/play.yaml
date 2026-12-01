@@ -11,6 +11,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import { CircleX, LoaderCircle, TriangleAlert } from 'lucide-react';
 import { activeAt, renderScore, scoreXml, RenderedScore } from './score';
 import { Button } from '@/components/ui/button';
+import type { NotePick } from './noteSpans';
 import FollowButton from './FollowButton';
 import { watchManualScroll } from './follow';
 
@@ -21,6 +22,8 @@ interface Props {
   playing: boolean;
   /** Transport position in quarter beats. */
   currentBeat: number;
+  /** A click on a note: where it starts, to find its text. */
+  onNote?: (pick: NotePick) => void;
 }
 
 /** Wait this long after the last keystroke before engraving again. */
@@ -38,7 +41,7 @@ const Page = memo(function Page({ svg, index }: { svg: string; index: number }) 
   );
 });
 
-export default function ScoreView({ text, visible, playing, currentBeat }: Props) {
+export default function ScoreView({ text, visible, playing, currentBeat, onNote }: Props) {
   const [rendered, setRendered] = useState<RenderedScore | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -184,7 +187,19 @@ export default function ScoreView({ text, visible, playing, currentBeat }: Props
       )}
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto bg-background">
         {rendered ? (
-          <div ref={pagesRef} className="mx-auto flex w-full max-w-[860px] flex-col gap-5 p-5">
+          <div
+            ref={pagesRef}
+            className="mx-auto flex w-full max-w-[860px] flex-col gap-5 p-5"
+            onClick={(e) => {
+              // A note jumps to its text. The beat it starts on is the first
+              // stop of the cursor that lists it; the engraving does not say
+              // which track it is, so a chord split over tracks picks the first.
+              const id = (e.target as Element).closest('.vf-stavenote[id]')?.id;
+              if (!onNote || !id) return;
+              const stop = rendered.cursor.ids.findIndex((ids) => ids.includes(id));
+              if (stop >= 0) onNote({ startBeat: rendered.cursor.beats[stop] });
+            }}
+          >
             {rendered.pages.map((svg, i) => (
               <Page key={i} svg={svg} index={i} />
             ))}

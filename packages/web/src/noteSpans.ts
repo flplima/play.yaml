@@ -146,3 +146,16 @@ export function buildNoteSpans(text: string): NoteSpan[] {
   walk(doc, doc.measure);
   return spans;
 }
+
+/** A note somebody clicked: where it starts and, when the view knows them, its track and pitch. */
+export interface NotePick {
+  startBeat: number;
+  /** The track's name (its key under `tracks:`). */
+  track?: string;
+}
+
+/** The text span of a clicked note: a 'note' span that starts at its beat, on its track when there is one. */
+export function findNoteSpan(spans: NoteSpan[], pick: NotePick): NoteSpan | undefined {
+  const at = spans.filter((s) => s.kind === 'note' && Math.abs(s.startBeat - pick.startBeat) < 1e-3);
+  return at.find((s) => pick.track !== undefined && s.track === pick.track) ?? at[0];
+}
