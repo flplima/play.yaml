@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import { CC, beatsToSeconds, tempoSegments } from '@play.yaml/core';
 import type { CompiledSong, ControlEvent, TempoSegment } from '@play.yaml/core';
 import { GRUVBOX, fgAlpha, trackColor, withAlpha } from './palette';
+import type { NotePick } from './noteSpans';
 import PianoKeys, { isBlack, type KeysApi } from './PianoKeys';
 
 interface Props {
@@ -23,6 +24,8 @@ interface Props {
   currentBeat: number;
   /** A click on the roll: the beat under the pointer. */
   onSeek?: (beat: number) => void;
+  /** A click on a note: where it starts and its track, to find its text. */
+  onNote?: (pick: NotePick) => void;
 }
 
 /** Beats of music visible above the keyboard. */
@@ -102,7 +105,7 @@ function pitchRange(song: CompiledSong | null): { lo: number; hi: number } {
   return { lo: Math.max(0, lo - 2), hi: Math.min(127, hi + 2) };
 }
 
-export default function PianoRoll({ song, currentBeat, onSeek }: Props) {
+export default function PianoRoll({ song, currentBeat, onSeek, onNote }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const keysRef = useRef<KeysApi | null>(null);
@@ -274,12 +277,28 @@ export default function PianoRoll({ song, currentBeat, onSeek }: Props) {
       <div
         ref={wrapRef}
         className={onSeek ? 'relative min-h-0 flex-1 cursor-pointer' : 'relative min-h-0 flex-1'}
-        title={onSeek ? 'Click a bar to jump there' : undefined}
+        title={onSeek ? 'Click a bar to jump there, a note to find its text' : undefined}
         onClick={(e) => {
           const box = e.currentTarget.getBoundingClientRect();
-          if (!onSeek || box.height <= 0) return;
+          if (box.height <= 0 || box.width <= 0) return;
           // Notes fall: the strike line at the bottom is now, each beat up is a beat later.
-          onSeek(currentBeat + ((box.bottom - e.clientY) / box.height) * LOOK_AHEAD);
+          const beat = currentBeat + ((box.bottom - e.clientY) / box.height) * LOOK_AHEAD;
+          if (onNote) {
+            // A note under the pointer: jump to its text. Empty space seeks.
+            const midi = lo + Math.floor(((e.clientX - box.left) / box.width) * Math.max(1, hi - lo + 1));
+            let hit: NotePick | undefined;
+            let hitTime = -Infinity;
+            (song?.tracks ?? []).forEach((t) => {
+              for (const n of t.timeline) {
+                if (n.midi === midi && n.time <= beat && beat < n.time + n.duration && n.time > hitTime) {
+                  hit = { startBeat: n.time, track: t.name };
+                  hitTime = n.time;
+                }
+              }
+            });
+            if (hit) return onNote(hit);
+          }
+          onSeek?.(beat);
         }}
       >
         <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />

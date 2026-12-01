@@ -28,6 +28,20 @@ const chrome = EditorView.theme(
     '.cm-searchMatch': { backgroundColor: g.bg2, outline: `1px solid ${g.yellow}` },
     '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: g.bg3 },
     '.cm-tooltip': { backgroundColor: g.bg1, color: g.fg, border: `1px solid ${g.bg2}` },
+    // Compile errors and warnings (diagnostics.ts): a wavy underline and a gutter dot.
+    '.cm-lintRange': { backgroundImage: 'none', paddingBottom: '0' },
+    '.cm-lintRange-error': { textDecoration: `underline wavy ${g.red}`, textUnderlineOffset: '3px' },
+    '.cm-lintRange-warning': { textDecoration: `underline wavy ${g.yellow}`, textUnderlineOffset: '3px' },
+    '.cm-lint-marker': { width: '0.8em', height: '0.8em' },
+    '.cm-lint-marker-error': {
+      content: 'none', borderRadius: '50%', backgroundColor: g.red,
+    },
+    '.cm-lint-marker-warning': {
+      content: 'none', borderRadius: '50%', backgroundColor: g.yellow,
+    },
+    '.cm-tooltip-lint .cm-diagnostic': { borderLeftWidth: '4px' },
+    '.cm-diagnostic-error': { borderLeftColor: g.red },
+    '.cm-diagnostic-warning': { borderLeftColor: g.yellow },
     '.cm-panels': { backgroundColor: g.bg1, color: g.fg },
   },
   { dark: true },
