@@ -27,22 +27,25 @@ export function useTransportKeys(keys: TransportKeys): void {
       if (!mine(e, arrow)) return;
       if (e.code === 'Space') {
         e.preventDefault();
+        e.stopPropagation();
         if (e.repeat) return;
         if (e.shiftKey) latest.current.restart();
         else latest.current.toggle();
       } else if (arrow && !e.shiftKey) {
         e.preventDefault();
+        e.stopPropagation(); // before a focused tab or radio group moves itself
         latest.current.step(e.key === 'ArrowLeft' ? -1 : 1);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space' && mine(e)) e.preventDefault();
     };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    // Capture: ahead of a focused button, tab or radio's own key handling.
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
     };
   }, []);
 }

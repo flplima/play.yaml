@@ -3,6 +3,7 @@ import {
   type CompiledSong, type Orchestra, type TrackBus,
 } from '@play.yaml/core';
 import { httpAssets } from './vpo';
+import { barsToBeats } from './transport';
 import {
   CONTROL_CHANGE, NOTE_OFF, NOTE_ON, allNotesOff, routeKey, sendExpression, wireChannel, type RouteMap,
 } from './routes';
@@ -172,8 +173,17 @@ async function startRun(
   await Tone.start(); // Resume the audio context (requires a user gesture).
 
   const transport = Tone.getTransport();
-  transport.stop();
+  // Stopping a transport that is already stopped replaces the earlier stop, and
+  // the ticks Tone memoized for it go stale: a run that follows could wrap at once.
+  if (transport.state !== 'stopped') transport.stop();
   transport.cancel(0);
+  // A run that stopped mid-ramp leaves its tempo automation on the shared
+  // transport: dropped here, or the new run's clock would follow it.
+  try {
+    transport.bpm.cancelScheduledValues(Tone.now());
+  } catch {
+    // Nothing scheduled.
+  }
   transport.position = 0;
   const startTempo = tempoAt(song, startBeat);
   transport.bpm.value = startTempo.bpm * speed;
@@ -518,7 +528,8 @@ async function startRun(
   applyEnds(song, 0, first.endBeat);
   // Tone starts a lookahead (100 ms) from now; keep the moment for the clock.
   const startAt = Tone.now();
-  transport.start(startAt, atBeat(startBeat));
+  transport.position = atBeat(startBeat);
+  transport.start(startAt);
   if (startTempo.rampTo !== undefined && startTempo.rampBeats) {
     // Starting inside a ritardando or accelerando: finish the ramp.
     const sec = (startTempo.rampBeats * 60) / ((startTempo.bpm + startTempo.rampTo) / 2) / speed;
@@ -671,7 +682,8 @@ async function startRun(
     getPositionBeats: (extraLeadSec = 0) => {
       if (stopped) return 0;
       const t = heardTime(ctx) + VISUAL_LEAD_SEC + extraLeadSec;
-      if (t < startAt) return startBeat + ((t - startAt) * startTempo.bpm * speed) / 60;
+      // Before the first beat: counting in from the top, but never behind a beat we were sent to.
+      if (t < startAt) return startBeat > 0 ? startBeat : ((t - startAt) * startTempo.bpm * speed) / 60;
       return transport.getTicksAtTime(t) / ppq;
     },
     setVolume: (v: number) => {
@@ -710,10 +722,7 @@ export async function playSong(
 
   const rangeBeats = () => {
     if (!loopBars) return undefined;
-    const mb = latest.measureBeats;
-    const from = (Math.max(1, loopBars.from) - 1) * mb;
-    const to = Math.min(Math.max(loopBars.from, loopBars.to) * mb, latest.lengthBeats);
-    return from < to ? { from, to } : undefined;
+    return barsToBeats(loopBars, latest.measureBeats, latest.lengthBeats);
   };
 
   const here = () => (run && !paused ? Math.max(0, run.getPositionBeats()) : held);
