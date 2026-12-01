@@ -20,3 +20,5 @@ export * from './schedule';
 export * from './notate';
 export * from './notation';
 export * from './musicxml';
+export { CompileError, errorDiagnostic } from './diagnostics';
+export type { Diagnostic } from './diagnostics';
