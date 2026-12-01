@@ -16,7 +16,8 @@ import { encodeMidi } from './src/exporter';
 import { decodeMidi, compareMidi } from './src/fidelity';
 import { alignPerformance, songAlignInput, barAt, AlignInput } from './src/align';
 import { notateMeasures, separateVoices } from './src/notate';
-import { parseYaml } from './src/yaml';
+import { SourceRange, YamlError, parseYaml, parseYamlWithSource } from './src/yaml';
+import { CompileError, errorDiagnostic } from './src/diagnostics';
 import { tempoSegments, beatsToSeconds, secondsToBeats, TempoSegment } from './src/time';
 import { panicMessages } from './src/midiPanic';
 import { DEFAULT_CONTROLS, DEFAULT_GATE, PRESET_PROGRAMS, controlValue, presetProgram } from './src/vocabulary';
@@ -1254,6 +1255,119 @@ check('anchors work on numbered measures', () => {
 });
 check('an unknown alias throws', () => {
   assert.throws(() => parseYaml('play:\n  - *nope\n'), /no &nope anchor/);
+});
+
+console.log('\nsource ranges:');
+/** The text a range covers. */
+function textAt(src: string, range: SourceRange | undefined): string | undefined {
+  return range && src.slice(range.start.offset, range.end.offset);
+}
+check('parseYamlWithSource returns the same document as parseYaml', () => {
+  const src = 'tempo: 90\ntracks:\n  lead:\n    play:\n      - 1: &a "c d e f"\n      - *a\n';
+  assert.deepStrictEqual(parseYamlWithSource(src).doc, parseYaml(src));
+});
+check('ranges of nested keys and values, quoted and unquoted', () => {
+  const src = 'title: Song # a comment\ntracks:\n  lead:\n    preset: violin\n    play: "c d e f"\n';
+  const { source } = parseYamlWithSource(src);
+  assert.strictEqual(textAt(src, source.key(['tracks', 'lead', 'preset'])), 'preset');
+  assert.strictEqual(textAt(src, source.value(['tracks', 'lead', 'preset'])), 'violin');
+  assert.strictEqual(textAt(src, source.value(['tracks', 'lead', 'play'])), '"c d e f"');
+  assert.strictEqual(textAt(src, source.value(['title'])), 'Song');
+  assert.strictEqual(textAt(src, source.key(['tracks', 'lead'])), 'lead');
+  assert.strictEqual(textAt(src, source.value(['tracks', 'lead'])), 'preset: violin\n    play: "c d e f"');
+  const range = source.value(['tracks', 'lead', 'preset'])!;
+  assert.deepStrictEqual(range.start, { offset: src.indexOf('violin'), line: 4, column: 13 });
+});
+check('ranges of list items, numbered measures and flow collections', () => {
+  const src = "play:\n  - 'c d'\n  - 12: \"e f g a\"\n  - set: [legato, cantabile]\n  - x: { tempo: 90, set: forte }\n";
+  const { doc, source } = parseYamlWithSource(src);
+  assert.strictEqual(textAt(src, source.value(['play', 0])), "'c d'");
+  assert.strictEqual(source.key(['play', 0]), undefined);
+  assert.strictEqual(textAt(src, source.key(['play', 1, '12'])), '12');
+  assert.strictEqual(textAt(src, source.value(['play', 1, 12])), '"e f g a"');
+  assert.strictEqual(textAt(src, source.value(['play', 2, 'set', 1])), 'cantabile');
+  assert.strictEqual(textAt(src, source.key(['play', 3, 'x', 'set'])), 'set');
+  assert.strictEqual(textAt(src, source.value(['play', 3, 'x', 'set'])), 'forte');
+  // Lookups by container work the same.
+  assert.strictEqual(textAt(src, source.valueIn(doc.play[3].x, 'tempo')), '90');
+});
+check('a block scalar\'s range covers its lines', () => {
+  const src = 'play: |\n  c c g g\n  a a g ~\nscale: d major\n';
+  const { source } = parseYamlWithSource(src);
+  assert.strictEqual(textAt(src, source.value(['play'])), 'c c g g\n  a a g ~');
+  assert.strictEqual(textAt(src, source.value(['scale'])), 'd major');
+  assert.strictEqual(source.value(['scale'])!.start.line, 4);
+});
+check('an alias has the range where it is written; inside it, the anchor\'s', () => {
+  const src = 'a: &m { tempo: 90 }\nb: *m\nplay:\n  - 1: &theme "c d e d"\n  - 2: *theme\n';
+  const { source } = parseYamlWithSource(src);
+  assert.strictEqual(textAt(src, source.value(['play', 0, '1'])), '"c d e d"');
+  assert.strictEqual(textAt(src, source.value(['play', 1, '2'])), '*theme');
+  assert.strictEqual(textAt(src, source.value(['b'])), '*m');
+  // `b` is the very object `a` holds, so what is inside it is where `a` wrote it.
+  assert.strictEqual(source.value(['b', 'tempo'])!.start.line, 1);
+});
+check('a YAML syntax error carries its range', () => {
+  const src = 'play:\n  - "c d"\n  - *nope\n';
+  let error: unknown;
+  try { parseYaml(src); } catch (e) { error = e; }
+  assert.ok(error instanceof YamlError);
+  assert.match((error as YamlError).message, /no &nope anchor/);
+  assert.strictEqual(textAt(src, (error as YamlError).range), '*nope');
+  assert.strictEqual((error as YamlError).range.start.line, 3);
+  const flow = 'set: { preset: choir, set: legato, cantabile }\n';
+  assert.throws(() => parseYaml(flow), (e: YamlError) => textAt(flow, e.range) === 'cantabile');
+});
+check('an unknown key: the compile error points at the key', () => {
+  const src = 'tracks:\n  lead:\n    instrumnet: violin\n    play: "c d e f"\n';
+  const { doc, source } = parseYamlWithSource(src);
+  let error: unknown;
+  try { compileDoc(doc, { source }); } catch (e) { error = e; }
+  assert.ok(error instanceof CompileError);
+  assert.match((error as CompileError).message, /unknown key "instrumnet"/);
+  assert.strictEqual(textAt(src, (error as CompileError).range), 'instrumnet');
+  assert.strictEqual(errorDiagnostic(error).range, (error as CompileError).range);
+  // Without the source, the same message and no range.
+  assert.throws(() => compileDoc(parseYaml(src)), (e: Error) =>
+    e.message === (error as Error).message && !(e as CompileError).range);
+});
+check('a bad mark inside a numbered measure: the error points at the bar\'s string', () => {
+  const src = 'play:\n  - "c d e f"\n  - 12: "c ||octave zzz|| d"\n';
+  const { doc, source } = parseYamlWithSource(src);
+  assert.throws(() => compileDoc(doc, { source }), (e: CompileError) => textAt(src, e.range) === 'c ||octave zzz|| d');
+});
+check('a misspelled play-list key points at the key, also after a wait', () => {
+  const src = 'tracks:\n  lead:\n    wait: 2\n    play:\n      - "c d e f"\n      - tempi: 90\n';
+  const { doc, source } = parseYamlWithSource(src);
+  assert.throws(() => compileDoc(doc, { source }), (e: CompileError) => textAt(src, e.range) === 'tempi');
+});
+check('an unknown token: the warning points at the token; warnings stay plain strings', () => {
+  const src = 'tracks:\n  lead:\n    play:\n      - "c d e f"\n      - "c ~ xq ~"\n';
+  const { doc, source } = parseYamlWithSource(src);
+  const song = compileDoc(doc, { source });
+  const plain = compileDoc(parseYaml(src));
+  assert.deepStrictEqual(song.warnings, plain.warnings);
+  assert.strictEqual(plain.diagnostics, undefined);
+  assert.strictEqual(song.diagnostics!.length, 1);
+  assert.strictEqual(song.diagnostics![0].severity, 'warning');
+  assert.strictEqual(song.diagnostics![0].message, song.warnings[0]);
+  assert.strictEqual(textAt(src, song.diagnostics![0].range), 'xq');
+  const { diagnostics: _d, ...rest } = song;
+  assert.strictEqual(JSON.stringify(rest), JSON.stringify(plain));
+});
+check('warnings inside sections and repeats point into the section', () => {
+  const src = 'sections:\n  verse:\n    loop: false\n    lead:\n      play:\n        - 2x: ["c d e f", "c d zz f"]\n';
+  const { doc, source } = parseYamlWithSource(src);
+  const song = compileDoc(doc, { source });
+  assert.strictEqual(textAt(src, song.diagnostics![0].range), 'zz');
+  assert.strictEqual(song.diagnostics![0].range!.start.line, 6);
+});
+check('a block-scalar play: the warning finds its bar line', () => {
+  const src = 'play: |\n  c d e f\n  g qq e c\n';
+  const { doc, source } = parseYamlWithSource(src);
+  const song = compileDoc(doc, { source });
+  assert.strictEqual(textAt(src, song.diagnostics![0].range), 'qq');
+  assert.strictEqual(song.diagnostics![0].range!.start.line, 3);
 });
 
 console.log('\nset patches on tracks and directives:');

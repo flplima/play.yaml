@@ -22,6 +22,8 @@ import {
   ArpSpec, DEFAULT_SEED, HumanizeSpec, SpreadSpec, WalkSpec, WalkState,
   expandArp, expandSpread, expandWalk, hash01, normalizeHumanize,
 } from './generate';
+import { SourceRange, YamlSource } from './yaml';
+import { Diagnostic, Origin, Trace, located } from './diagnostics';
 
 /** Every `time`, `duration` and `rampBeats` below is in quarter-note beats. */
 export interface TimelineEvent {
@@ -372,6 +374,13 @@ export interface CompileOptions {
    * bar map (`bars`). This is what sheet music is drawn from.
    */
   written?: boolean;
+  /**
+   * The score's source table, from `parseYamlWithSource`. With it, compile
+   * errors are `CompileError`s with a `range`, and the song carries
+   * `diagnostics`: its warnings with where each one is written. Without it the
+   * compile is exactly as before.
+   */
+  source?: YamlSource;
 }
 
 export interface CompiledTrack {
@@ -435,6 +444,16 @@ export interface CompiledSong {
    * typo in a mark or a pitch is visible instead of just sounding wrong.
    */
   warnings: string[];
+  /**
+   * The same warnings, each with the range it is about (the bar's string, or
+   * the token in it). Set only when the compile was given `source`.
+   */
+  diagnostics?: Diagnostic[];
+}
+
+/** A diagnostic, with `range` left out when there is none. */
+function diagnostic(severity: Diagnostic['severity'], message: string, range?: SourceRange): Diagnostic {
+  return range ? { severity, message, range } : { severity, message };
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +503,11 @@ interface EmitCtx {
   warnings: string[];
   /** 1-based measure being compiled, so a warning can name it. */
   measureNumber: number;
+  /** Traced compile only: where the measure being compiled is written. */
+  measureRange?: SourceRange;
+  /** Traced compile only: the range of each warning, in step with `warnings`. */
+  warningRanges?: (SourceRange | undefined)[];
+  trace?: Trace;
   /** Seed for chance/humanize — same seed, same compiled song. */
   seed: number;
   /** Probability each struck note sounds (1 = always). */
@@ -567,7 +591,9 @@ function noteUnknownToken(ctx: EmitCtx, token: string, kind: 'pitch' | 'drum' | 
     : 'not a note, degree, chord or rest';
   const where = `bar ${ctx.measureNumber}`;
   const message = `${where}: unknown token "${tok}" (${what}) — silent`;
-  if (!ctx.warnings.includes(message)) ctx.warnings.push(message);
+  if (ctx.warnings.includes(message)) return;
+  ctx.warnings.push(message);
+  ctx.warningRanges?.push(ctx.trace?.token(ctx.measureRange, tok) ?? ctx.measureRange);
 }
 
 /**
@@ -800,67 +826,92 @@ function expandGenerator(item: PlayGenerator, gen: GenState): string {
  * lexicographically. Expansion is deterministic, so repeated walks over the
  * same list always agree.
  */
-function playItems(play: PlayInput, pass = 0, gen?: GenState): (string | PlayDirective)[] {
+function playItems(
+  play: PlayInput,
+  pass = 0,
+  gen?: GenState,
+  /** Traced compile: errors get the item's range, and `origins` fills in step with the result. */
+  trace?: Trace,
+  origins?: (Origin | undefined)[],
+): (string | PlayDirective)[] {
   gen ??= { walk: { count: 0 } };
   const raw = Array.isArray(play) ? play : String(play).split('\n');
   const out: (string | PlayDirective)[] = [];
-  for (const item of raw) {
-    if (item && typeof item === 'object' && Object.keys(item).some((k) => REPEAT_KEY.test(k))) {
-      for (const [key, content] of Object.entries(item)) {
-        const match = REPEAT_KEY.exec(key);
-        if (!match) {
-          throw new Error(`A repeat item ("${Object.keys(item).find((k) => REPEAT_KEY.test(k))}:") can't mix with "${key}" — put other keys in their own list item.`);
-        }
-        if (content == null) {
-          throw new Error(`"${key}:" needs the measures to repeat as its value.`);
-        }
-        const times = parseInt(match[1], 10);
-        for (let p = 0; p < times; p++) {
-          const inner = playItems(content as PlayInput, pass * times + p, gen);
-          for (const entry of inner) {
-            if (entry && typeof entry === 'object' && Object.keys(entry).some((k) => /^\d+$/.test(k))) {
-              throw new Error(
-                `Numbered measures can't sit inside a "${key}:" repeat — a repeat has no fixed bar to anchor them to.`,
-              );
-            }
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    /** Where each pushed entry comes from; unset means this item. */
+    let from: Origin | undefined = { container: raw, key: i };
+    try {
+      if (item && typeof item === 'object' && Object.keys(item).some((k) => REPEAT_KEY.test(k))) {
+        for (const [key, content] of Object.entries(item)) {
+          const match = REPEAT_KEY.exec(key);
+          if (!match) {
+            throw located(new Error(`A repeat item ("${Object.keys(item).find((k) => REPEAT_KEY.test(k))}:") can't mix with "${key}" — put other keys in their own list item.`), trace?.key(item, key));
           }
-          out.push(...inner);
+          if (content == null) {
+            throw located(new Error(`"${key}:" needs the measures to repeat as its value.`), trace?.key(item, key));
+          }
+          const times = parseInt(match[1], 10);
+          for (let p = 0; p < times; p++) {
+            const innerOrigins: (Origin | undefined)[] | undefined = origins && [];
+            const inner = playItems(content as PlayInput, pass * times + p, gen, trace, innerOrigins);
+            for (const entry of inner) {
+              if (entry && typeof entry === 'object' && Object.keys(entry).some((k) => /^\d+$/.test(k))) {
+                throw new Error(
+                  `Numbered measures can't sit inside a "${key}:" repeat — a repeat has no fixed bar to anchor them to.`,
+                );
+              }
+            }
+            out.push(...inner);
+            if (innerOrigins) origins!.push(...innerOrigins);
+          }
         }
+        continue;
       }
-      continue;
+      if (item && typeof item === 'object' && 'alternate' in item) {
+        const keys = Object.keys(item);
+        if (keys.length > 1) {
+          throw new Error(`An "alternate:" item can't mix with "${keys.find((k) => k !== 'alternate')}" — put other keys in their own list item.`);
+        }
+        const entries = (item as PlayAlternate).alternate;
+        if (!Array.isArray(entries) || entries.length === 0) {
+          throw new Error('"alternate:" needs a list of measures to cycle through, one per pass.');
+        }
+        const pick = ((pass % entries.length) + entries.length) % entries.length;
+        const chosen = entries[pick];
+        from = { container: entries, key: pick };
+        if (typeof chosen === 'string') {
+          out.push(stripComment(chosen));
+        } else if (chosen && typeof chosen === 'object' &&
+          Object.keys(chosen).some((k) => (GENERATOR_KEYS as readonly string[]).includes(k))) {
+          try {
+            out.push(expandGenerator(chosen, gen));
+          } catch (error) {
+            throw trace ? located(error, trace.place(entries, pick)) : error;
+          }
+        } else {
+          throw new Error('"alternate:" entries must be measure strings or generator items (spread/arp/walk) — one bar each.');
+        }
+        continue;
+      }
+      if (item && typeof item === 'object' &&
+        Object.keys(item).some((k) => (GENERATOR_KEYS as readonly string[]).includes(k))) {
+        out.push(expandGenerator(item as PlayGenerator, gen));
+        continue;
+      }
+      out.push(withoutComments(item as string | PlayDirective, trace));
+    } catch (error) {
+      throw trace ? located(error, trace.place(raw, i)) : error;
+    } finally {
+      // `continue` runs this too: every pushed entry gets its origin.
+      if (origins) while (origins.length < out.length) origins.push(from);
     }
-    if (item && typeof item === 'object' && 'alternate' in item) {
-      const keys = Object.keys(item);
-      if (keys.length > 1) {
-        throw new Error(`An "alternate:" item can't mix with "${keys.find((k) => k !== 'alternate')}" — put other keys in their own list item.`);
-      }
-      const entries = (item as PlayAlternate).alternate;
-      if (!Array.isArray(entries) || entries.length === 0) {
-        throw new Error('"alternate:" needs a list of measures to cycle through, one per pass.');
-      }
-      const chosen = entries[((pass % entries.length) + entries.length) % entries.length];
-      if (typeof chosen === 'string') {
-        out.push(stripComment(chosen));
-      } else if (chosen && typeof chosen === 'object' &&
-        Object.keys(chosen).some((k) => (GENERATOR_KEYS as readonly string[]).includes(k))) {
-        out.push(expandGenerator(chosen, gen));
-      } else {
-        throw new Error('"alternate:" entries must be measure strings or generator items (spread/arp/walk) — one bar each.');
-      }
-      continue;
-    }
-    if (item && typeof item === 'object' &&
-      Object.keys(item).some((k) => (GENERATOR_KEYS as readonly string[]).includes(k))) {
-      out.push(expandGenerator(item as PlayGenerator, gen));
-      continue;
-    }
-    out.push(withoutComments(item as string | PlayDirective));
   }
   return out;
 }
 
 /** A play item with the `#` comments taken off its bar strings. */
-function withoutComments(item: string | PlayDirective): string | PlayDirective {
+function withoutComments(item: string | PlayDirective, trace?: Trace): string | PlayDirective {
   if (typeof item === 'string') return stripComment(item);
   if (!item || typeof item !== 'object') return item;
   let copy: PlayDirective | undefined;
@@ -870,6 +921,7 @@ function withoutComments(item: string | PlayDirective): string | PlayDirective {
       (copy as Record<string, unknown>)[key] = stripComment(value);
     }
   }
+  if (copy && trace) trace.link(copy, (key) => ({ container: item, key }));
   return copy ?? item;
 }
 
@@ -891,6 +943,10 @@ export interface PlayMeasureEntry {
  * directive-only lines (which occupy no slot).
  */
 export function playMeasureEntries(play: PlayInput | undefined): PlayMeasureEntry[] {
+  return measureEntries(play);
+}
+
+function measureEntries(play: PlayInput | undefined, trace?: Trace): PlayMeasureEntry[] {
   if (play == null) return [];
   const out: PlayMeasureEntry[] = [];
   let m = 0;
@@ -900,7 +956,7 @@ export function playMeasureEntries(play: PlayInput | undefined): PlayMeasureEntr
     out.push({ text, index: m });
     if (occupiesBar(text)) m++;
   };
-  for (const item of playItems(play)) {
+  for (const item of playItems(play, 0, undefined, trace)) {
     if (item && typeof item === 'object') {
       for (const [key, value] of Object.entries(item)) {
         if (/^\d+$/.test(key) && typeof value === 'string') {
@@ -926,6 +982,8 @@ export interface PlayResult {
   warnings: string[];
   /** Written mode only: the bar map, one entry per measure. */
   bars?: BarInfo[];
+  /** Traced compile only: the warnings with their ranges. */
+  diagnostics?: Diagnostic[];
 }
 
 /**
@@ -946,6 +1004,10 @@ export function parsePlayFull(
    */
   opening: ControlEvent[] = [],
   options: CompileOptions = {},
+  /** Traced compile: follows measures back to where they are written. */
+  trace?: Trace,
+  /** Where the whole play value is written: the range for what can't be placed more closely. */
+  playRange?: SourceRange,
 ): PlayResult {
   const written = options.written === true;
   let measureBeats = measureToBeats(props.measure);
@@ -971,6 +1033,8 @@ export function parsePlayFull(
     rubato: written ? 0 : props.rubato ?? worded.rubato ?? 0,
     warnings: [],
     measureNumber: 1,
+    warningRanges: trace ? [] : undefined,
+    trace,
     seed: props.seed ?? DEFAULT_SEED,
     chance: Math.max(0, Math.min(1, props.chance ?? 1)),
     humanize: written ? undefined : normalizeHumanize(props.humanize),
@@ -1211,21 +1275,49 @@ export function parsePlayFull(
     m = target;
   };
 
-  for (const item of playItems(play)) {
+  /** Where a measure string is written: its place, narrowed to the text inside quotes. */
+  const measureRange = (place: SourceRange | undefined, text: string) =>
+    trace!.within(place ?? playRange, text.trim()) ?? place ?? playRange;
+  const compileAt = (text: string, range: SourceRange | undefined) => {
+    if (!trace) return compileMeasure(text);
+    ctx.measureRange = range;
+    try {
+      compileMeasure(text);
+    } catch (error) {
+      throw located(error, range);
+    }
+  };
+
+  const origins: (Origin | undefined)[] | undefined = trace && [];
+  const items = playItems(play, 0, undefined, trace, origins);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const origin = origins?.[i];
     if (item && typeof item === 'object') {
-      checkDirectiveKeys(item, m + 1);
-      applyPatch(directivePatch(item), beat);
-      if (item.set !== undefined) applySet(item.set, beat);
+      try {
+        checkDirectiveKeys(item, m + 1, trace);
+        applyPatch(directivePatch(item), beat);
+      } catch (error) {
+        throw trace && origin ? located(error, trace.place(origin.container, origin.key)) : error;
+      }
+      if (item.set !== undefined) {
+        try {
+          applySet(item.set, beat);
+        } catch (error) {
+          throw trace ? located(error, trace.place(item, 'set')) : error;
+        }
+      }
       for (const [key, value] of Object.entries(item)) {
         if (/^\d+$/.test(key) && typeof value === 'string') {
           const target = parseInt(key, 10) - 1;
           if (target >= 0) jumpTo(target); // numbered measure: jump to its slot
-          compileMeasure(value);
+          compileAt(value, trace && measureRange(trace.place(item, key), value));
         }
       }
       continue;
     }
-    compileMeasure(String(item));
+    const text = String(item);
+    compileAt(text, trace && measureRange(origin && trace.place(origin.container, origin.key), text));
   }
 
   ctx.events.sort((a, b) => a.time - b.time || a.midi - b.midi);
@@ -1324,6 +1416,9 @@ export function parsePlayFull(
   }
 
   const result: PlayResult = { timeline: ctx.events, controls, tempos, lengthBeats: endBeat, warnings: ctx.warnings };
+  if (trace) {
+    result.diagnostics = ctx.warnings.map((message, k) => diagnostic('warning', message, ctx.warningRanges![k]));
+  }
   if (written) result.bars = bars;
   return result;
 }
@@ -1348,20 +1443,20 @@ function notatedMeterText(measure: string | number): string {
 const DIRECTIVE_KEYS = new Set<string>([...DIRECTIVE_PROPS, 'set']);
 
 /** A mapping item in a play list takes props, `set:` and bar numbers only. */
-function checkDirectiveKeys(item: PlayDirective, bar: number): void {
+function checkDirectiveKeys(item: PlayDirective, bar: number, trace?: Trace): void {
   for (const key of Object.keys(item)) {
     if (/^\d+$/.test(key) || DIRECTIVE_KEYS.has(key)) continue;
     if (key === 'dynamic' || key === 'articulation') {
-      throw new Error(
+      throw located(new Error(
         `bar ${bar}: "${key}:" is a track key. Inside a play list, write the word as its own line: - "${item[key as keyof PlayDirective]}".`,
-      );
+      ), trace?.key(item, key));
     }
     const hint = suggestKey(key, [...DIRECTIVE_KEYS, ...GENERATOR_KEYS, 'alternate']);
-    throw new Error(
+    throw located(new Error(
       `bar ${bar}: "${key}:" can't change inside a play list.` +
         (hint ? ` Did you mean "${hint}"?` : ` Inside a play list a mapping takes ${[...DIRECTIVE_KEYS].join(', ')}, ` +
           `a bar number, a repeat (2x:) or a generator.`),
-    );
+    ), trace?.key(item, key));
   }
 }
 
@@ -1392,10 +1487,10 @@ const SECTION_KEYS = new Set(['loop', 'wait']);
 const SECTION_TRACK_KEYS = new Set(['wait', 'set', 'play', ...DIRECTIVE_PROPS]);
 
 /** Bars a play list spans (numbered keys included). */
-function measureSpan(play: PlayInput | undefined): number {
+function measureSpan(play: PlayInput | undefined, trace?: Trace): number {
   if (play == null) return 0;
   let span = 0;
-  for (const entry of playMeasureEntries(play)) span = Math.max(span, entry.index + 1);
+  for (const entry of measureEntries(play, trace)) span = Math.max(span, entry.index + 1);
   return span;
 }
 
@@ -1409,25 +1504,29 @@ function measureSpan(play: PlayInput | undefined): number {
  * is compiled twice: a first pass with the waits before the loop point, then
  * a clean pass that becomes the body repeated forever.
  */
-export function expandSections(doc: SongDoc): { doc: SongDoc; loopStartBar: number | null } {
+export function expandSections(
+  doc: SongDoc,
+  /** Traced compile: errors get ranges, and the copies made here link back to the sections. */
+  trace?: Trace,
+): { doc: SongDoc; loopStartBar: number | null } {
   if (!doc.sections || typeof doc.sections !== 'object') return { doc, loopStartBar: null };
   if (doc.play != null) {
-    throw new Error('Use either a top-level "play:" or "sections:", not both.');
+    throw located(new Error('Use either a top-level "play:" or "sections:", not both.'), trace?.key(doc, 'play'));
   }
   if (doc.wait != null) {
-    throw new Error('With "sections:", "wait:" goes on a section or on a track inside one.');
+    throw located(new Error('With "sections:", "wait:" goes on a section or on a track inside one.'), trace?.key(doc, 'wait'));
   }
   for (const [name, node] of Object.entries(doc.tracks ?? {})) {
     if (node && typeof node === 'object' && node.wait != null) {
-      throw new Error(
+      throw located(new Error(
         `With "sections:", the top-level track "${name}" can't wait — put "wait:" on its part inside a section.`,
-      );
+      ), trace?.key(node, 'wait'));
     }
     if (node && typeof node === 'object' && (node.play != null || node.tracks)) {
-      throw new Error(
+      throw located(new Error(
         `With "sections:", the top-level track "${name}" declares the instrument only ` +
           `(preset, kit, controls…) — its music lives inside the sections.`,
-      );
+      ), trace?.key(node, node.play != null ? 'play' : 'tracks'));
     }
   }
 
@@ -1451,14 +1550,15 @@ export function expandSections(doc: SongDoc): { doc: SongDoc; loopStartBar: numb
       .filter(([key]) => !SECTION_KEYS.has(key))
       .map(([trackName, node]) => {
         if (!node || typeof node !== 'object') {
-          throw new Error(`Section "${name}": track "${trackName}" must be a mapping with a "play:".`);
+          throw located(new Error(`Section "${name}": track "${trackName}" must be a mapping with a "play:".`),
+            trace?.place(section, trackName));
         }
         for (const key of Object.keys(node)) {
           if (!SECTION_TRACK_KEYS.has(key)) {
-            throw new Error(
+            throw located(new Error(
               `Section "${name}", track "${trackName}": "${key}" can't change per section — ` +
                 `declare it on the top-level track.`,
-            );
+            ), trace?.key(node, key));
           }
         }
         return [trackName, node as SectionTrack];
@@ -1471,7 +1571,7 @@ export function expandSections(doc: SongDoc): { doc: SongDoc; loopStartBar: numb
     let length = 0;
     for (const [, node] of tracks) {
       const wait = sectionWait + (withWaits ? Math.max(0, node.wait ?? 0) : 0);
-      length = Math.max(length, wait + measureSpan(node.play));
+      length = Math.max(length, wait + measureSpan(node.play, trace));
     }
     for (const [trackName, node] of tracks) {
       const list = listFor(trackName);
@@ -1484,28 +1584,40 @@ export function expandSections(doc: SongDoc): { doc: SongDoc; loopStartBar: numb
         if (node[key] !== undefined) (overrides as Record<string, unknown>)[key] = node[key];
       }
       if (node.set !== undefined) overrides.set = node.set;
-      if (Object.keys(overrides).length) list.push(overrides);
+      if (Object.keys(overrides).length) {
+        trace?.link(overrides, (key) => ({ container: node, key }));
+        list.push(overrides);
+      }
 
       let rel = 0; // section-relative bar of the next plain measure string
-      for (const item of playItems(node.play ?? [], pass)) {
+      const origins: (Origin | undefined)[] | undefined = trace && [];
+      const items = playItems(node.play ?? [], pass, undefined, trace, origins);
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
         if (item && typeof item === 'object') {
           const rekeyed: PlayDirective = {};
+          const renamed = trace && new Map<string, string>();
           for (const [key, value] of Object.entries(item)) {
             if (/^\d+$/.test(key)) {
               // Numbered measures inside a section are section-relative.
               const target = parseInt(key, 10);
               rekeyed[startBar + target] = value as string | undefined;
+              renamed?.set(String(startBar + target), key);
               rel = target - 1;
               if (typeof value === 'string' && occupiesBar(value)) rel++;
             } else {
               (rekeyed as Record<string, unknown>)[key] = value;
             }
           }
+          if (renamed) trace!.link(rekeyed, (key) => ({ container: item, key: renamed.get(key) ?? key }));
           list.push(rekeyed);
           continue;
         }
         const text = String(item);
-        list.push({ [startBar + rel + 1]: text });
+        const entry = { [startBar + rel + 1]: text };
+        const origin = origins?.[i];
+        if (origin) trace!.link(entry, () => origin);
+        list.push(entry);
         if (occupiesBar(text)) rel++;
       }
     }
@@ -1522,10 +1634,10 @@ export function expandSections(doc: SongDoc): { doc: SongDoc; loopStartBar: numb
       continue;
     }
     if (cycle.length) {
-      throw new Error(
+      throw located(new Error(
         `Section "${name}" comes after the forever-looping tail of the song — ` +
           `give it "loop: true" or move it before the loop.`,
-      );
+      ), trace?.key(doc.sections, name));
     }
     const times = loop === false ? 1 : Math.max(0, Math.floor(loop));
     for (let pass = 0; pass < times; pass++) emit(name, section, pass === 0, pass);
@@ -1545,9 +1657,16 @@ export function expandSections(doc: SongDoc): { doc: SongDoc; loopStartBar: numb
   const tracks: Record<string, TrackNode> = {};
   for (const name of order) {
     tracks[name] = { ...(baseTracks[name] ?? {}), play: lists.get(name)! };
+    const base = baseTracks[name];
+    if (trace && base) trace.link(tracks[name], (key) => (key === 'play' ? undefined : { container: base, key }));
   }
   const { sections: _sections, ...rest } = doc;
-  return { doc: { ...rest, tracks }, loopStartBar };
+  const out = { ...rest, tracks };
+  if (trace) {
+    trace.link(out, (key) => ({ container: doc, key }));
+    trace.link(tracks, (key) => ({ container: baseTracks, key }));
+  }
+  return { doc: out, loopStartBar };
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,19 +1721,20 @@ function suggestKey(key: string, known: Iterable<string>): string | undefined {
  * Refuse keys the compiler would otherwise skip without a word: a typo like
  * `instrumnet:` used to leave the track on the default piano.
  */
-function checkTrackKeys(node: TrackNode, where: string, isRoot: boolean): void {
+function checkTrackKeys(node: TrackNode, where: string, isRoot: boolean, trace?: Trace): void {
   for (const key of Object.keys(node)) {
     if (TRACK_KEYS.has(key) || (isRoot && ROOT_KEYS.has(key))) continue;
     if (key === 'sample' || key === 'instrument') {
-      throw new Error(`${where}: "${key}:" is now "preset:" (preset: ${node[key as keyof TrackNode]}).`);
+      throw located(new Error(`${where}: "${key}:" is now "preset:" (preset: ${node[key as keyof TrackNode]}).`),
+        trace?.key(node, key));
     }
     const known = isRoot ? [...TRACK_KEYS, ...ROOT_KEYS] : [...TRACK_KEYS];
     const hint = suggestKey(key, known);
     const tracksHint = !isRoot || hint ? '' : ` A track goes under "tracks:".`;
-    throw new Error(
+    throw located(new Error(
       `${where}: unknown key "${key}".` +
         (hint ? ` Did you mean "${hint}"?` : '') + tracksHint,
-    );
+    ), trace?.key(node, key));
   }
 }
 
@@ -1689,16 +1809,27 @@ function effectiveProps(
   node: TrackNode,
   inherited: TrackProps,
   where = 'score',
+  trace?: Trace,
 ): { props: TrackProps; opening: ControlEvent[] } {
-  checkWorded('dynamic', node.dynamic, where);
-  checkWorded('articulation', node.articulation, where);
+  for (const key of ['dynamic', 'articulation'] as const) {
+    try {
+      checkWorded(key, node[key], where);
+    } catch (error) {
+      throw trace ? located(error, trace.place(node, key)) : error;
+    }
+  }
   let props: TrackProps = { ...inherited };
   for (const key of INHERITED) {
     if (node[key] !== undefined) (props as Record<string, unknown>)[key] = node[key];
   }
   let opening: ControlEvent[] = [];
   if (node.set !== undefined) {
-    const patch = parseSet(node.set, props.controls);
+    let patch: SetPatch;
+    try {
+      patch = parseSet(node.set, props.controls);
+    } catch (error) {
+      throw trace ? located(error, trace.place(node, 'set')) : error;
+    }
     props = patchProps(props, patch);
     opening = (patch.ccs ?? []).map((c) => ({ time: 0, cc: c.cc, value: c.value }));
   }
@@ -1743,21 +1874,31 @@ function waitBars(value: unknown, where: string): number {
  * A play value that starts `bars` later: an empty numbered bar moves the
  * cursor to the entry, and the play's own numbered bars move with it.
  */
-export function delayPlay(play: PlayInput, bars: number): PlayInput {
+export function delayPlay(
+  play: PlayInput,
+  bars: number,
+  /** Traced compile: the shifted copies link back to the originals. */
+  trace?: Trace,
+): PlayInput {
   if (bars <= 0) return play;
   const items = Array.isArray(play) ? play : String(play).split('\n');
   const out: Exclude<PlayInput, string> = [{ [bars + 1]: '' }];
   for (const item of items) {
     if (item && typeof item === 'object' && Object.keys(item).some((k) => /^\d+$/.test(k))) {
       const shifted: Record<string, unknown> = {};
+      const renamed = trace && new Map<string, string>();
       for (const [key, value] of Object.entries(item)) {
-        shifted[/^\d+$/.test(key) ? String(parseInt(key, 10) + bars) : key] = value;
+        const to = /^\d+$/.test(key) ? String(parseInt(key, 10) + bars) : key;
+        shifted[to] = value;
+        renamed?.set(to, key);
       }
+      if (renamed) trace!.link(shifted, (key) => ({ container: item, key: renamed.get(key) ?? key }));
       out.push(shifted as PlayDirective);
     } else {
       out.push(item);
     }
   }
+  if (trace) trace.link(out, (key) => (key === '0' ? undefined : { container: items, key: Number(key) - 1 }));
   return out;
 }
 
@@ -1765,45 +1906,64 @@ export function delayPlay(play: PlayInput, bars: number): PlayInput {
  * Compile a document (which is itself a track) into flat per-track timelines.
  */
 export function compileDoc(doc: SongDoc, options: CompileOptions = {}): CompiledSong {
+  const trace = options.source ? new Trace(options.source) : undefined;
   if (!doc || typeof doc !== 'object') {
-    throw new Error('Score must be a mapping with a "play:", "sections:" or "tracks:" key.');
+    throw located(new Error('Score must be a mapping with a "play:", "sections:" or "tracks:" key.'), trace?.source.value([]));
   }
 
-  const { doc: expanded, loopStartBar } = expandSections(doc);
+  const { doc: expanded, loopStartBar } = expandSections(doc, trace);
   doc = expanded;
 
   // velocity and gate are deliberately left unset here so that their worded
   // forms (`dynamic:` / `articulation:`) can supply them.
-  checkTrackKeys(doc, 'score', true);
+  checkTrackKeys(doc, 'score', true, trace);
   const root = effectiveProps(doc, {
     tempo: DEFAULT_TEMPO,
     measure: DEFAULT_MEASURE,
     preset: DEFAULT_PRESET,
     octave: DEFAULT_OCTAVE,
-  }, 'score');
+  }, 'score', trace);
   const rootProps = root.props;
 
   const tracks: CompiledTrack[] = [];
   const warnings: string[] = [];
+  /** Traced compile: the range of each warning, by its message. */
+  const warningRanges = new Map<string, SourceRange | undefined>();
+  const warn = (message: string, range: SourceRange | undefined) => {
+    if (warnings.includes(message)) return;
+    warnings.push(message);
+    if (trace) warningRanges.set(message, range);
+  };
   const tempoMap: TempoEvent[] = [];
   let lengthBeats = 0;
   let nextChannel = 1;
 
-  const walk = (node: TrackNode, name: string, inherited: TrackProps, parent?: string, waited = 0) => {
-    if (node !== doc) checkTrackKeys(node, `track "${name}"`, false);
-    const { props, opening } = node === doc ? root : effectiveProps(node, inherited, `track "${name}"`);
-    const wait = waited + waitBars(node.wait, node === doc ? 'score' : `track "${name}"`);
+  /** `here`: where the track's name is written, for errors that can't be placed more closely. */
+  const walk = (node: TrackNode, name: string, inherited: TrackProps, parent?: string, waited = 0, here?: SourceRange) => {
+    try {
+      walkTrack(node, name, inherited, parent, waited);
+    } catch (error) {
+      throw located(error, here);
+    }
+  };
+  const walkTrack = (node: TrackNode, name: string, inherited: TrackProps, parent: string | undefined, waited: number) => {
+    if (node !== doc) checkTrackKeys(node, `track "${name}"`, false, trace);
+    const { props, opening } = node === doc ? root : effectiveProps(node, inherited, `track "${name}"`, trace);
+    let wait: number;
+    try {
+      wait = waited + waitBars(node.wait, node === doc ? 'score' : `track "${name}"`);
+    } catch (error) {
+      throw located(error, trace?.place(node, 'wait'));
+    }
     if (node.lyrics != null && node.play == null) {
-      throw new Error(`${node === doc ? 'score' : `track "${name}"`}: "lyrics:" needs a "play:" to sit under.`);
+      throw located(new Error(`${node === doc ? 'score' : `track "${name}"`}: "lyrics:" needs a "play:" to sit under.`),
+        trace?.key(node, 'lyrics'));
     }
 
     if (node.play != null) {
-      const { timeline, controls, tempos, lengthBeats: trackBeats, warnings: trackWarnings, bars } =
-        parsePlayFull(delayPlay(node.play, wait), props, opening, options);
-      for (const w of trackWarnings) {
-        const tagged = `${name}: ${w}`;
-        if (!warnings.includes(tagged)) warnings.push(tagged);
-      }
+      const { timeline, controls, tempos, lengthBeats: trackBeats, warnings: trackWarnings, bars, diagnostics } =
+        parsePlayFull(delayPlay(node.play, wait, trace), props, opening, options, trace, trace?.place(node, 'play'));
+      trackWarnings.forEach((w, k) => warn(`${name}: ${w}`, diagnostics?.[k].range));
       lengthBeats = Math.max(lengthBeats, trackBeats);
       const preset = props.preset ?? DEFAULT_PRESET;
       // Tempo belongs to the song, not a voice — merge every track's changes.
@@ -1832,7 +1992,11 @@ export function compileDoc(doc: SongDoc, options: CompileOptions = {}): Compiled
         const onsets = [...new Set(writtenLine.map((e) => e.time))].sort((a, b) => a - b);
         const { lyrics, extra } = placeLyrics(String(node.lyrics), onsets);
         tracks[tracks.length - 1].lyrics = lyrics;
-        if (extra) warnings.push(`${name}: lyrics: ${extra} syllable${extra > 1 ? 's' : ''} past the last note`);
+        if (extra) {
+          const message = `${name}: lyrics: ${extra} syllable${extra > 1 ? 's' : ''} past the last note`;
+          warnings.push(message);
+          if (trace) warningRanges.set(message, trace.place(node, 'lyrics'));
+        }
       }
       if (bars && parent !== undefined) tracks[tracks.length - 1].parent = parent;
     }
@@ -1841,11 +2005,11 @@ export function compileDoc(doc: SongDoc, options: CompileOptions = {}): Compiled
       for (const [childName, child] of Object.entries(node.tracks)) {
         if (child == null) continue; // `name:` with nothing under it: an empty slot
         if (typeof child !== 'object' || Array.isArray(child)) {
-          throw new Error(
+          throw located(new Error(
             `Track "${childName}" must be a mapping (preset:, play:…), not ${JSON.stringify(child)}.`,
-          );
+          ), trace?.place(node.tracks, childName));
         }
-        walk(child, childName, props, node === doc ? undefined : name, wait);
+        walk(child, childName, props, node === doc ? undefined : name, wait, trace?.key(node.tracks, childName));
       }
     }
   };
@@ -1853,14 +2017,14 @@ export function compileDoc(doc: SongDoc, options: CompileOptions = {}): Compiled
   walk(doc, doc.title || 'main', rootProps);
 
   if (tracks.length === 0) {
-    throw new Error('Score has nothing to play — add a "play:" or "tracks:" key.');
+    throw located(new Error('Score has nothing to play — add a "play:" or "tracks:" key.'), trace?.source.value([]));
   }
 
   // One tempo change per beat position; a later track's declaration wins.
   const byTime = new Map<number, TempoEvent>();
   for (const t of tempoMap) byTime.set(t.time, t);
 
-  return {
+  const song: CompiledSong = {
     title: doc.title,
     bpm: rootProps.tempo ?? DEFAULT_TEMPO,
     measureBeats: measureToBeats(rootProps.measure),
@@ -1875,4 +2039,6 @@ export function compileDoc(doc: SongDoc, options: CompileOptions = {}): Compiled
     tracks,
     warnings,
   };
+  if (trace) song.diagnostics = warnings.map((message) => diagnostic('warning', message, warningRanges.get(message)));
+  return song;
 }
