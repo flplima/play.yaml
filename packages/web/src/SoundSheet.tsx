@@ -19,6 +19,8 @@ interface Props {
   onLoopChange: (loop: boolean) => void;
   metronome: boolean;
   onMetronomeChange: (on: boolean) => void;
+  /** Speed and loop bars. */
+  practice: ReactNode;
   /** The MIDI routing, shown while the output is Web MIDI. */
   routing: ReactNode;
   /** The track monitor: tempo, last notes and controllers. */
@@ -75,6 +77,11 @@ export default function SoundSheet(p: Props) {
               // A thumb-sized hit area and knob; Radix jumps to wherever you touch the track.
               className="h-11 [&_[role=slider]]:size-6"
             />
+          </div>
+
+          <div className="flex flex-col gap-1.5 border-t border-secondary pt-3">
+            <span className="text-xs text-muted-foreground">Practice</span>
+            {p.practice}
           </div>
 
           <div className="flex flex-col border-t border-secondary">

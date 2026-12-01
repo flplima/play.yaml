@@ -21,6 +21,8 @@ interface Props {
   song: CompiledSong | null;
   /** Transport position. Notes are placed relative to it. */
   currentBeat: number;
+  /** A click on the roll: the beat under the pointer. */
+  onSeek?: (beat: number) => void;
 }
 
 /** Beats of music visible above the keyboard. */
@@ -100,7 +102,7 @@ function pitchRange(song: CompiledSong | null): { lo: number; hi: number } {
   return { lo: Math.max(0, lo - 2), hi: Math.min(127, hi + 2) };
 }
 
-export default function PianoRoll({ song, currentBeat }: Props) {
+export default function PianoRoll({ song, currentBeat, onSeek }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const keysRef = useRef<KeysApi | null>(null);
@@ -269,7 +271,17 @@ export default function PianoRoll({ song, currentBeat }: Props) {
     <div className="flex h-full w-full flex-col overflow-hidden bg-stage">
       {/* The canvas takes whatever height the keyboard leaves, so the strike
           line is always exactly where the keys begin. */}
-      <div ref={wrapRef} className="relative min-h-0 flex-1">
+      <div
+        ref={wrapRef}
+        className={onSeek ? 'relative min-h-0 flex-1 cursor-pointer' : 'relative min-h-0 flex-1'}
+        title={onSeek ? 'Click a bar to jump there' : undefined}
+        onClick={(e) => {
+          const box = e.currentTarget.getBoundingClientRect();
+          if (!onSeek || box.height <= 0) return;
+          // Notes fall: the strike line at the bottom is now, each beat up is a beat later.
+          onSeek(currentBeat + ((box.bottom - e.clientY) / box.height) * LOOK_AHEAD);
+        }}
+      >
         <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />
       </div>
       <PianoKeys lo={lo} hi={hi} apiRef={keysRef} />

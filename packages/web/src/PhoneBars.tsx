@@ -10,7 +10,7 @@ import type { ComponentType, ReactNode } from 'react';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
 import type { EditorView } from '@codemirror/view';
 import type { CompiledSong } from '@play.yaml/core';
-import { ChevronDown, Code, Ellipsis, KeyboardMusic, Link2, Music, Play, Repeat, SlidersHorizontal, Square } from 'lucide-react';
+import { ChevronDown, Code, Ellipsis, KeyboardMusic, Link2, Music, Pause, Play, Repeat, SlidersHorizontal, Square } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { calculateRealTempo } from './liveState';
 import { GithubMark, HarmonyIcon } from './icons';
@@ -101,29 +101,64 @@ interface PlayerProps {
   currentBeat: number;
   onPlay: () => void;
   onStop: () => void;
+  paused: boolean;
+  onTogglePause: () => void;
+  /** A tap on the progress strip: the beat under the finger. */
+  onSeek: (beat: number) => void;
+  /** The bars looping, shown on the strip. */
+  loopRange: { from: number; to: number } | null;
   loop: boolean;
   onLoopChange: (loop: boolean) => void;
   onOpenSound: () => void;
 }
 
-export function PlayerBar({ song, playing, currentBeat, onPlay, onStop, loop, onLoopChange, onOpenSound }: PlayerProps) {
+export function PlayerBar({ song, playing, currentBeat, onPlay, onStop, paused, onTogglePause, onSeek, loopRange, loop, onLoopChange, onOpenSound }: PlayerProps) {
   const measure = Math.max(1, song?.measureBeats ?? 4);
   const length = song?.lengthBeats ?? 0;
   const bars = Math.max(1, Math.ceil(length / measure));
   const beat = Math.max(0, currentBeat);
   const bar = Math.min(bars, Math.floor(beat / measure) + 1);
-  const progress = playing && length > 0 ? Math.min(1, beat / length) : 0;
+  const progress = length > 0 ? Math.min(1, beat / length) : 0;
   const tempo = calculateRealTempo(song, beat);
 
   return (
     <section aria-label="Player" className="relative flex h-16 shrink-0 items-center gap-2.5 border-t border-border bg-card pr-1.5 pl-3">
-      <div aria-hidden="true" className="absolute inset-x-0 -top-px h-[3px] bg-secondary">
-        <div className="h-full bg-primary" style={{ width: `${progress * 100}%` }} />
+      {/* A 3 px line with a 20 px target: a tap puts the playhead on the bar under the finger. */}
+      <div
+        role="slider"
+        aria-label="Position"
+        aria-valuemin={1}
+        aria-valuemax={bars}
+        aria-valuenow={bar}
+        aria-valuetext={`bar ${bar} of ${bars}`}
+        title="Tap a bar to jump there"
+        onPointerDown={(e) => {
+          const box = e.currentTarget.getBoundingClientRect();
+          if (length > 0 && box.width > 0) onSeek(((e.clientX - box.left) / box.width) * length);
+        }}
+        className="absolute inset-x-0 -top-2.5 z-10 flex h-5 cursor-pointer items-center"
+      >
+        <div aria-hidden="true" className="relative h-[3px] w-full bg-secondary">
+          {loopRange && length > 0 && (
+            <div
+              className="absolute inset-y-0 bg-primary/35"
+              style={{
+                left: `${(((loopRange.from - 1) * measure) / length) * 100}%`,
+                width: `${(((loopRange.to - loopRange.from + 1) * measure) / length) * 100}%`,
+              }}
+            />
+          )}
+          <div className="absolute inset-y-0 left-0 bg-primary" style={{ width: `${progress * 100}%` }} />
+        </div>
       </div>
       <PlayButton playing={playing} disabled={!playing && !song} onClick={playing ? onStop : onPlay} />
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate text-[13px]">
-          {!song ? 'Nothing to play' : playing ? `bar ${bar} of ${bars}` : `${bars} ${bars === 1 ? 'bar' : 'bars'}`}
+          {!song
+            ? 'Nothing to play'
+            : playing || beat > 0
+              ? `bar ${bar} of ${bars}${paused ? ' · paused' : ''}`
+              : `${bars} ${bars === 1 ? 'bar' : 'bars'}`}
         </span>
         {song && (
           <span className="truncate text-[11px] text-muted-foreground">
@@ -131,6 +166,11 @@ export function PlayerBar({ song, playing, currentBeat, onPlay, onStop, loop, on
           </span>
         )}
       </div>
+      {playing && (
+        <button type="button" aria-label={paused ? 'Resume' : 'Pause'} onClick={onTogglePause} className={iconButton}>
+          {paused ? <Play className="fill-current" /> : <Pause className="fill-current" />}
+        </button>
+      )}
       <button
         type="button"
         aria-label="Loop"

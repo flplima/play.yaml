@@ -33,6 +33,8 @@ interface Props {
    * it, so each gets the whole width instead of half the height.
    */
   compact?: boolean;
+  /** A click on the chord strip: the beat under the pointer. */
+  onSeek?: (beat: number) => void;
 }
 
 /** Room the compact view's switches take above its picture. */
@@ -128,7 +130,7 @@ function triangleAt(i: number, j: number, minor: boolean): [number, number][] {
   return minor ? [[i, j], [i + 1, j], [i + 1, j - 1]] : [[i, j], [i + 1, j], [i, j + 1]];
 }
 
-export default function HarmonyView({ song, currentBeat, compact = false }: Props) {
+export default function HarmonyView({ song, currentBeat, compact = false, onSeek }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [fifths, setFifths] = useState(false);
@@ -218,7 +220,16 @@ export default function HarmonyView({ song, currentBeat, compact = false }: Prop
 
   return (
     <div ref={wrapRef} className="relative h-full w-full overflow-hidden bg-stage">
-      <canvas ref={canvasRef} className="block h-full w-full" />
+      <canvas
+        ref={canvasRef}
+        className="block h-full w-full"
+        onClick={(e) => {
+          const box = e.currentTarget.getBoundingClientRect();
+          // Only the strip: its middle is now, each STRIP_PX_PER_BEAT is a beat.
+          if (!onSeek || !progression.length || e.clientY < box.bottom - STRIP_H) return;
+          onSeek(currentBeat + (e.clientX - box.left - box.width / 2) / STRIP_PX_PER_BEAT);
+        }}
+      />
       {compact ? (
         <div className="absolute inset-x-3 top-3 flex items-center justify-between gap-2">
           <div role="radiogroup" aria-label="Picture" className="flex rounded-lg border border-border bg-card/80 p-0.5">
