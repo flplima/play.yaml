@@ -7,7 +7,8 @@ import {
   CONTROL_CHANGE, NOTE_OFF, NOTE_ON, allNotesOff, routeKey, sendExpression, wireChannel, type RouteMap,
 } from './routes';
 
-export interface PlaybackHandle {
+/** What one transport run offers; `PlaybackHandle` adds the controls that restart it. */
+interface RunHandle {
   stop: () => void;
   /** Resolves when playback finishes (or is stopped). */
   done: Promise<void>;
@@ -27,7 +28,35 @@ export interface PlaybackHandle {
   update: (song: CompiledSong) => Promise<number | null>;
 }
 
+export interface PlaybackHandle extends RunHandle {
+  /**
+   * Jump to `beat` (quarter notes): sounding notes are cut and the score's
+   * controls and tempo at that beat are put back. While paused, it moves
+   * where `resume` will start.
+   */
+  seek: (beat: number) => void;
+  /** Silence everything and hold the position; `resume` continues from it. */
+  pause: () => void;
+  resume: () => void;
+  isPaused: () => boolean;
+  /** Loop bars `from` to `to` (1-based, inclusive) instead of the song's own loop; null clears it. */
+  setLoopBars: (range: BarRange | null) => void;
+  /** Preview speed: 1 is the written tempo. Never touches the score or an export. */
+  setSpeed: (speed: number) => void;
+}
+
+export interface BarRange {
+  from: number;
+  to: number;
+}
+
 export interface PlayOptions {
+  /** Where to start, in beats (default the top). */
+  startBeat?: number;
+  /** A user loop over whole bars; wins over `loop`. */
+  loopBars?: BarRange | null;
+  /** Tempo factor for the preview (default 1). */
+  speed?: number;
   loop?: boolean;
   /** 0.0 to 1.0. */
   volume?: number;
@@ -129,12 +158,16 @@ const MIDI_START: Record<number, number> = {
  * a boundary event retires the old generation's leftovers — so edits land on
  * the barline while the transport never stops.
  */
-export async function playSong(
+async function startRun(
   song: CompiledSong,
   routes: RouteMap,
   midiOutputs: Map<string, MIDIOutput>,
-  opts: PlayOptions = {},
-): Promise<PlaybackHandle> {
+  opts: PlayOptions & { range?: { from: number; to: number } },
+): Promise<RunHandle> {
+  const speed = opts.speed && opts.speed > 0 ? opts.speed : 1;
+  const startBeat = Math.max(0, opts.startBeat ?? 0);
+  const range = opts.range;
+  const loopOn = Boolean(opts.loop || range);
   const Tone = await loadTone();
   await Tone.start(); // Resume the audio context (requires a user gesture).
 
@@ -142,7 +175,8 @@ export async function playSong(
   transport.stop();
   transport.cancel(0);
   transport.position = 0;
-  transport.bpm.value = song.bpm;
+  const startTempo = tempoAt(song, startBeat);
+  transport.bpm.value = startTempo.bpm * speed;
   const ppq = transport.PPQ;
   /**
    * Stop any tempo ramp at `time`, at the value it has reached. Unlike
@@ -238,7 +272,8 @@ export async function playSong(
   const buildGeneration = (s: CompiledSong, gen: number, initial: boolean) => {
     // Note lengths follow the tempo map, as every offline render's do.
     const segments = tempoSegments(s.bpm, s.tempoMap);
-    const seconds = (from: number, to: number) => beatsToSeconds(segments, to) - beatsToSeconds(segments, from);
+    const seconds = (from: number, to: number) =>
+      (beatsToSeconds(segments, to) - beatsToSeconds(segments, from)) / speed;
     const buses: TrackBus[] = [];
     busesByGen.set(gen, buses);
     let endBeat = 0;
@@ -248,22 +283,28 @@ export async function playSong(
     // not in the ending's: the tempo, the pedal, the dynamics and every other
     // control. Scheduled first, so the score's own events at the same beat
     // land after it. On the first pass it changes nothing.
-    const loopFrom = s.loopStartBeats ?? 0;
+    const loopFrom = range ? range.from : (s.loopStartBeats ?? 0);
     const loopResets: Array<(time: number) => void> = [];
-    if (opts.loop) {
+    // Starting past the top: every control the score set before that beat.
+    const carryIn = (track: CompiledSong['tracks'][number]) => {
+      const last = new Map<number, number>();
+      if (initial && startBeat > 0) for (const c of track.controls) if (c.time < startBeat) last.set(c.cc, c.value);
+      return last;
+    };
+    if (loopOn) {
       schedulers.push((from, to) => {
         if (loopFrom < from || loopFrom >= to) return;
         register(gen, transport.schedule((time) => {
           const tempo = tempoAt(s, loopFrom);
           holdTempo(time); // an ending's ritardando
           try {
-            transport.bpm.setValueAtTime(tempo.bpm, time);
+            transport.bpm.setValueAtTime(tempo.bpm * speed, time);
           } catch {
-            transport.bpm.value = tempo.bpm;
+            transport.bpm.value = tempo.bpm * speed;
           }
           if (tempo.rampTo !== undefined && tempo.rampBeats) {
-            const seconds = (tempo.rampBeats * 60) / ((tempo.bpm + tempo.rampTo) / 2);
-            transport.bpm.linearRampToValueAtTime(tempo.rampTo, time + seconds);
+            const seconds = (tempo.rampBeats * 60) / ((tempo.bpm + tempo.rampTo) / 2) / speed;
+            transport.bpm.linearRampToValueAtTime(tempo.rampTo * speed, time + seconds);
           }
           for (const reset of loopResets) reset(time);
         }, atBeat(loopFrom)));
@@ -292,6 +333,7 @@ export async function playSong(
           sendExpression(output, ch, firstVelocity);
           expressionByChannel.set(chKey, firstVelocity);
         }
+        for (const [cc, value] of carryIn(track)) output.send([CONTROL_CHANGE | ch, cc & 0x7f, value & 0x7f]);
 
         const carried = controlsBefore(track, loopFrom);
         if (carried.size) {
@@ -339,6 +381,7 @@ export async function playSong(
       } else {
         const voice = trackVoice(ctx, masterGain, track, orchestra.get(track.name));
         buses.push(voice.bus);
+        for (const [cc, value] of carryIn(track)) voice.bus.applyCC(cc, value, ctx.currentTime);
         const carried = controlsBefore(track, loopFrom);
         if (carried.size) {
           loopResets.push((time) => {
@@ -388,11 +431,11 @@ export async function playSong(
           holdTempo(time);
           if (change.rampBeats > 0) {
             // Ramp length in seconds, using the average of the two tempi.
-            const seconds = (change.rampBeats * 60) / ((fromBpm + change.bpm) / 2);
-            transport.bpm.setValueAtTime(fromBpm, time);
-            transport.bpm.linearRampToValueAtTime(change.bpm, time + seconds);
+            const seconds = (change.rampBeats * 60) / ((fromBpm + change.bpm) / 2) / speed;
+            transport.bpm.setValueAtTime(fromBpm * speed, time);
+            transport.bpm.linearRampToValueAtTime(change.bpm * speed, time + seconds);
           } else {
-            transport.bpm.setValueAtTime(change.bpm, time);
+            transport.bpm.setValueAtTime(change.bpm * speed, time);
           }
         }, atBeat(change.time)));
       }
@@ -437,10 +480,10 @@ export async function playSong(
   // from loopStartBeats; classic documents cycle the whole song.
   const applyEnds = (s: CompiledSong, gen: number, endBeat: number, minBeat = 0) => {
     const songEnd = Math.max(s.lengthBeats, endBeat);
-    if (opts.loop && songEnd > 0) {
+    if (loopOn && songEnd > 0) {
       looping = true;
-      loopStartBeat = Math.min(s.loopStartBeats ?? 0, songEnd);
-      loopEndBeat = songEnd;
+      loopStartBeat = Math.min(range ? range.from : (s.loopStartBeats ?? 0), songEnd);
+      loopEndBeat = range && range.to > loopStartBeat ? Math.min(range.to, songEnd) : songEnd;
       transport.loopStart = atBeat(loopStartBeat);
       transport.loopEnd = atBeat(loopEndBeat);
       transport.loop = true;
@@ -475,7 +518,16 @@ export async function playSong(
   applyEnds(song, 0, first.endBeat);
   // Tone starts a lookahead (100 ms) from now; keep the moment for the clock.
   const startAt = Tone.now();
-  transport.start(startAt);
+  transport.start(startAt, atBeat(startBeat));
+  if (startTempo.rampTo !== undefined && startTempo.rampBeats) {
+    // Starting inside a ritardando or accelerando: finish the ramp.
+    const sec = (startTempo.rampBeats * 60) / ((startTempo.bpm + startTempo.rampTo) / 2) / speed;
+    try {
+      transport.bpm.linearRampToValueAtTime(startTempo.rampTo * speed, startAt + sec);
+    } catch {
+      // The tempo stays where it started.
+    }
+  }
 
   const update = async (next: CompiledSong): Promise<number | null> => {
     if (stopped) return null;
@@ -565,6 +617,7 @@ export async function playSong(
         for (const change of next.tempoMap) {
           if (change.time <= boundary) effBpm = change.bpm;
         }
+        effBpm *= speed;
         const tempoTouched = next.tempoMap.length > 0
           || currentSong.tempoMap.length > 0
           || next.bpm !== currentSong.bpm;
@@ -583,7 +636,7 @@ export async function playSong(
         }
         // Later loop passes need the bars before the boundary too. These land
         // behind the transport's head, so they first fire after the wrap.
-        if (opts.loop) prep.scheduleWindow(0, boundary);
+        if (loopOn) prep.scheduleWindow(0, boundary);
         applyEnds(next, gen, prep.endBeat, boundary);
         currentSong = next;
         clicksPerMeasure = Math.max(1, Math.round(next.measureBeats));
@@ -618,12 +671,137 @@ export async function playSong(
     getPositionBeats: (extraLeadSec = 0) => {
       if (stopped) return 0;
       const t = heardTime(ctx) + VISUAL_LEAD_SEC + extraLeadSec;
-      if (t < startAt) return ((t - startAt) * song.bpm) / 60;
+      if (t < startAt) return startBeat + ((t - startAt) * startTempo.bpm * speed) / 60;
       return transport.getTicksAtTime(t) / ppq;
     },
     setVolume: (v: number) => {
       masterGain.gain.setValueAtTime(Math.max(0, Math.min(1, v)), ctx.currentTime);
     },
     update,
+  };
+}
+
+/**
+ * Play a song, with the transport controls on top of a run: seek, pause,
+ * resume, a loop over chosen bars and a preview speed. Each of them restarts
+ * the run at the wanted beat (the score's controls and tempo there are put
+ * back, see `startRun`), so what sounds is always cut cleanly. The latest
+ * score from `update` is what a restart plays, so a hot-swap survives them.
+ */
+export async function playSong(
+  song: CompiledSong,
+  routes: RouteMap,
+  midiOutputs: Map<string, MIDIOutput>,
+  opts: PlayOptions = {},
+): Promise<PlaybackHandle> {
+  let latest = song;
+  let loopBars = opts.loopBars ?? null;
+  let speed = opts.speed ?? 1;
+  let volume = opts.volume ?? 1;
+  let run: RunHandle | null = null;
+  let held = Math.max(0, opts.startBeat ?? 0); // where it is while no run is sounding
+  let paused = false;
+  let ended = false;
+  let token = 0;
+  // Runs share one transport, so they never overlap: each starts after the last settled.
+  let chain: Promise<void> = Promise.resolve();
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => (finish = resolve));
+
+  const rangeBeats = () => {
+    if (!loopBars) return undefined;
+    const mb = latest.measureBeats;
+    const from = (Math.max(1, loopBars.from) - 1) * mb;
+    const to = Math.min(Math.max(loopBars.from, loopBars.to) * mb, latest.lengthBeats);
+    return from < to ? { from, to } : undefined;
+  };
+
+  const here = () => (run && !paused ? Math.max(0, run.getPositionBeats()) : held);
+
+  const halt = () => {
+    const r = run;
+    run = null;
+    r?.stop();
+  };
+
+  const launch = async (beat: number, mine: number) => {
+    if (mine !== token || ended) return;
+    const used = latest;
+    const range = rangeBeats();
+    // A loop that starts outside itself would never wrap: begin at its top.
+    const from = range && (beat < range.from || beat >= range.to) ? range.from : beat;
+    const r = await startRun(used, routes, midiOutputs, { ...opts, volume, speed, startBeat: from, range });
+    if (mine !== token || ended) {
+      r.stop();
+      return;
+    }
+    run = r;
+    void r.done.then(() => {
+      if (run !== r) return;
+      run = null;
+      ended = true;
+      finish();
+    });
+    if (latest !== used) void r.update(latest);
+  };
+
+  const restart = (beat: number) => {
+    const mine = ++token;
+    held = beat;
+    halt();
+    chain = chain.then(() => launch(beat, mine)).catch((err) => console.warn('Playback restart failed:', err));
+  };
+
+  await launch(held, ++token);
+
+  return {
+    done,
+    stop: () => {
+      if (ended) return;
+      ended = true;
+      ++token;
+      halt();
+      finish();
+    },
+    getPositionBeats: (extraLeadSec = 0) => (run && !paused ? run.getPositionBeats(extraLeadSec) : held),
+    setVolume: (v: number) => {
+      volume = Math.max(0, Math.min(1, v));
+      run?.setVolume(volume);
+    },
+    update: (next: CompiledSong) => {
+      latest = next;
+      return run && !paused ? run.update(next) : Promise.resolve(null);
+    },
+    seek: (beat: number) => {
+      if (ended) return;
+      const to = Math.max(0, beat);
+      if (paused) held = to;
+      else restart(to);
+    },
+    pause: () => {
+      if (ended || paused) return;
+      held = here();
+      paused = true;
+      ++token;
+      halt();
+    },
+    resume: () => {
+      if (ended || !paused) return;
+      paused = false;
+      restart(held);
+    },
+    isPaused: () => paused,
+    setLoopBars: (range: BarRange | null) => {
+      loopBars = range;
+      const r = rangeBeats();
+      let at = here();
+      if (r && (at < r.from || at >= r.to)) at = r.from;
+      if (paused) held = at;
+      else if (!ended) restart(at);
+    },
+    setSpeed: (next: number) => {
+      speed = next;
+      if (!paused && !ended) restart(here());
+    },
   };
 }

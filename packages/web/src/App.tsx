@@ -13,6 +13,7 @@ import {
   Music,
   Link2,
   PanelRight,
+  Pause,
   Play,
   Save,
   Square,
@@ -39,6 +40,9 @@ import { Separator } from '@/components/ui/separator';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { playSong, PlaybackHandle } from './player';
+import PracticeControls from './PracticeControls';
+import { snapToBar, stepBar } from './transport';
+import { useTransportKeys } from './useTransportKeys';
 import { loadRoutes, routeKey, saveRoutes, MidiRoute, RouteMap } from './routes';
 import { encodeMp3, renderSong } from './render';
 import { renderScore, scoreXml } from './score';
@@ -137,6 +141,15 @@ export default function App() {
   const [makingPdf, setMakingPdf] = useState(false);
   const [loop, setLoop] = useState(true);
   const [metronome, setMetronome] = useState(false);
+  // Practice: a speed and a loop over bars, for the preview only. Kept here, not in the
+  // handle, so they carry over a Stop and a hot-swap.
+  const [speed, setSpeed] = useState(1);
+  const [loopOn, setLoopOn] = useState(false);
+  const [loopFrom, setLoopFrom] = useState(1);
+  const [loopTo, setLoopTo] = useState(4);
+  const [paused, setPaused] = useState(false);
+  // Where Play starts: set by a click while stopped.
+  const startBeat = useRef(0);
   const [showPanel, setShowPanel] = useState(true);
   const [mainTab, setMainTab] = useState<MainTab>('editor');
   // A phone gets one column: bars top and bottom, and the panels as sheets.
@@ -205,6 +218,8 @@ export default function App() {
     cancelAnimationFrame(highlightRaf.current);
     editorView.current?.dispatch({ effects: setPlayingNotes.of([]) });
     setPlaying(false);
+    setPaused(false);
+    startBeat.current = 0;
     setCurrentBeat(0);
   }, []);
 
@@ -366,6 +381,7 @@ export default function App() {
 
   const play = async () => {
     if (!song) return;
+    const from = startBeat.current; // stop() forgets it
     stop();
 
     const outputById = new Map(midi.outputs.map((o) => [o.id, o]));
@@ -374,6 +390,9 @@ export default function App() {
     try {
       handle = await playSong(song, outputMode === 'midi' ? routes : {}, outputById, {
         loop,
+        speed,
+        startBeat: from,
+        loopBars: loopOn ? { from: loopFrom, to: loopTo } : null,
         volume: masterVolume / 100,
         metronome: () => metronomeRef.current,
         onOrchestraFallback: (names) =>
@@ -388,6 +407,7 @@ export default function App() {
     }
     playback.current = handle;
     setPlaying(true);
+    setPaused(false);
     followEditor();
     const lead = leadTrack(song);
 
@@ -433,6 +453,73 @@ export default function App() {
       if (playback.current === handle) releasePlayback();
     });
   };
+
+  // ── transport: seek, pause, loop bars, speed ─────────────────────────
+  const shown = song ?? lastGoodSong;
+  const measure = shown?.measureBeats ?? 4;
+  const length = shown?.lengthBeats ?? 0;
+  const bars = Math.max(1, Math.ceil(length / Math.max(1, measure)));
+  // The range follows the score: edits that shorten it pull the range in.
+  const rangeFrom = Math.min(loopFrom, bars);
+  const rangeTo = Math.max(rangeFrom, Math.min(loopTo, bars));
+
+  useEffect(() => {
+    playback.current?.setLoopBars(loopOn ? { from: rangeFrom, to: rangeTo } : null);
+  }, [loopOn, rangeFrom, rangeTo]);
+  useEffect(() => {
+    playback.current?.setSpeed(speed);
+  }, [speed]);
+
+  /** Put the playhead at the bar nearest `beat`: now while playing, or where Play will start. */
+  const seekTo = (beat: number) => {
+    const at = snapToBar(beat, measure, length);
+    // A click outside the loop leaves the loop: it would otherwise pull the playhead back.
+    if (loopOn && (at < (rangeFrom - 1) * measure || at >= rangeTo * measure)) setLoopOn(false);
+    const handle = playback.current;
+    if (handle) handle.seek(at);
+    else {
+      startBeat.current = at;
+      setCurrentBeat(at);
+    }
+  };
+  const togglePlay = () => {
+    const handle = playback.current;
+    if (!handle) void play();
+    else if (handle.isPaused()) {
+      handle.resume();
+      setPaused(false);
+    } else {
+      handle.pause();
+      setPaused(true);
+    }
+  };
+  const restart = () => {
+    seekTo(0);
+    if (!playback.current) void play();
+    else if (playback.current.isPaused()) togglePlay();
+  };
+  const stepBars = (delta: -1 | 1) => {
+    const now = playback.current ? playback.current.getPositionBeats() : startBeat.current;
+    seekTo(stepBar(now, delta, measure, length));
+  };
+  useTransportKeys({ toggle: togglePlay, restart, step: stepBars });
+
+  const practice = (large: boolean) => (
+    <PracticeControls
+      bars={bars}
+      speed={speed}
+      onSpeedChange={setSpeed}
+      loopOn={loopOn}
+      onLoopOnChange={setLoopOn}
+      from={rangeFrom}
+      to={rangeTo}
+      onRangeChange={(from, to) => {
+        setLoopFrom(from);
+        setLoopTo(to);
+      }}
+      large={large}
+    />
+  );
 
   const downloadSlug = () => {
     const raw =
@@ -598,16 +685,27 @@ export default function App() {
 
         <div className="flex-1" />
 
-        <Button
-          variant={playing ? 'destructive' : 'default'}
-          size="lg"
-          className="font-semibold"
-          onClick={playing ? stop : () => void play()}
-          disabled={!playing && !song}
-        >
-          {playing ? <Square className="fill-current" /> : <Play className="fill-current" />}
-          {playing ? 'Stop' : 'Play'}
-        </Button>
+        {practice(false)}
+
+        <Hint label={playing ? 'Stop (Space pauses)' : 'Play from the start or from the bar you clicked (Space)'}>
+          <Button
+            variant={playing ? 'destructive' : 'default'}
+            size="lg"
+            className="font-semibold"
+            onClick={playing ? stop : () => void play()}
+            disabled={!playing && !song}
+          >
+            {playing ? <Square className="fill-current" /> : <Play className="fill-current" />}
+            {playing ? 'Stop' : 'Play'}
+          </Button>
+        </Hint>
+        {playing && (
+          <Hint label={paused ? 'Resume (Space). Shift+Space restarts, ← → step a bar' : 'Pause (Space). Shift+Space restarts, ← → step a bar'}>
+            <Button size="icon" variant="secondary" aria-label={paused ? 'Resume' : 'Pause'} onClick={togglePlay}>
+              {paused ? <Play className="fill-current" /> : <Pause className="fill-current" />}
+            </Button>
+          </Hint>
+        )}
 
         <DropdownMenu>
           <Hint label="Download this score as MIDI, MP3, a PDF of the sheet music or the play.yaml text">
@@ -721,10 +819,10 @@ export default function App() {
             />
           </TabsContent>
           <TabsContent value="roll" forceMount className="min-h-0 data-[state=inactive]:hidden">
-            <PianoRoll song={song} currentBeat={currentBeat} />
+            <PianoRoll song={song} currentBeat={currentBeat} onSeek={seekTo} />
           </TabsContent>
           <TabsContent value="harmony" forceMount className="min-h-0 data-[state=inactive]:hidden">
-            <HarmonyView song={song} currentBeat={currentBeat} compact={phone} />
+            <HarmonyView song={song} currentBeat={currentBeat} compact={phone} onSeek={seekTo} />
           </TabsContent>
           <TabsContent value="score" forceMount className="min-h-0 data-[state=inactive]:hidden">
             <ScoreView text={text} visible={mainTab === 'score'} playing={playing} currentBeat={currentBeat} />
@@ -820,6 +918,10 @@ export default function App() {
               currentBeat={currentBeat}
               onPlay={() => void play()}
               onStop={stop}
+              paused={paused}
+              onTogglePause={togglePlay}
+              onSeek={seekTo}
+              loopRange={loopOn ? { from: rangeFrom, to: rangeTo } : null}
               loop={loop}
               onLoopChange={setLoop}
               onOpenSound={() => setSheet('sound')}
@@ -850,6 +952,7 @@ export default function App() {
           routing={
             <RoutingPanel samples={samples} midi={midi} routes={routes} onRouteChange={handleRouteChange} disabled={false} />
           }
+          practice={practice(true)}
           monitor={<TrackMonitor song={lastGoodSong} currentBeat={currentBeat} playing={playing} />}
         />
         <MoreSheet
