@@ -8,6 +8,7 @@ import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { BLOCK_END, BLOCK_START, insertBlock, pointerBlock } from './src/agents-block';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -98,6 +99,54 @@ check('--verify counts note-ons in the raw bytes, not only the decoder\'s', () =
   const report = JSON.parse(r.stderr.slice(r.stderr.indexOf('{')));
   assert.strictEqual(report.sourceNotes, 11);
   assert.strictEqual(report.missing, 0);
+});
+
+// ---- play-yaml-agents: the marked block in AGENTS.md ----
+
+check('agents: a missing AGENTS.md is created with just the block', () => {
+  const r = insertBlock(null, pointerBlock());
+  assert.strictEqual(r.action, 'created');
+  assert.strictEqual(r.text, pointerBlock() + '\n');
+});
+
+check('agents: a file without the block gets it appended, the rest untouched', () => {
+  const before = '# my project\n\nuse tabs\n';
+  const r = insertBlock(before, pointerBlock());
+  assert.strictEqual(r.action, 'appended');
+  assert.ok(r.text.startsWith(before + '\n' + BLOCK_START));
+});
+
+check('agents: a second run changes nothing', () => {
+  const once = insertBlock('# x\n', pointerBlock()).text;
+  const twice = insertBlock(once, pointerBlock());
+  assert.strictEqual(twice.action, 'unchanged');
+  assert.strictEqual(twice.text, once);
+});
+
+check('agents: an old block is replaced in place, text around it kept byte for byte', () => {
+  const old = `top\n\n${BLOCK_START}\nstale\n${BLOCK_END}\n\nbottom   \n`;
+  const r = insertBlock(old, pointerBlock());
+  assert.strictEqual(r.action, 'updated');
+  assert.strictEqual(r.text, `top\n\n${pointerBlock()}\n\nbottom   \n`);
+});
+
+check('agents: the command writes AGENTS.md twice with the same result, and --print shows the rules', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'play-yaml-agents-'));
+  try {
+    const run = (...args: string[]) =>
+      spawnSync(process.execPath, [tsxCli, path.join(__dirname, 'src/agents.ts'), ...args], { cwd: dir, encoding: 'utf8' });
+    const first = run();
+    assert.strictEqual(first.status, 0, first.stderr);
+    assert.match(first.stdout, /created AGENTS\.md/);
+    const text = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
+    const second = run();
+    assert.match(second.stdout, /already has/);
+    assert.strictEqual(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8'), text);
+    const printed = run('--print');
+    assert.strictEqual(printed.stdout, fs.readFileSync(path.join(__dirname, 'agents.md'), 'utf8'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 if (failed.length) {
