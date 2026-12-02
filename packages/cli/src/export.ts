@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { encodeMidi, encodeMusicXml, scoreFromDoc } from '@play.yaml/core';
-import { loadDoc, loadScore, parseFlags, run, usage } from './shared';
+import { loadDoc, loadScore, parseFlags, reportWarnings, run, usage } from './shared';
 
 const HELP = `play.yaml → MIDI (multitrack), MusicXML or PDF (sheet music)
 
@@ -60,7 +60,7 @@ run(async () => {
     const { musicXmlToPdf } = await import('./pdf');
     const { bytes, pages } = await musicXmlToPdf(encodeMusicXml(score), paper);
     fs.writeFileSync(output, bytes);
-    for (const w of score.warnings) console.warn(`  ! ${w}`);
+    reportWarnings(score.warnings);
     console.log(
       `✔ ${output}  (${pages} page${pages === 1 ? '' : 's'}, ${paper === 'a4' ? 'A4' : 'US Letter'}, ${score.parts.length} part(s), ${score.measures.length} measures, ${bytes.length} bytes)`,
     );
@@ -73,7 +73,7 @@ run(async () => {
     const score = scoreFromDoc(loadDoc(input));
     const xml = encodeMusicXml(score);
     fs.writeFileSync(output, xml);
-    for (const w of score.warnings) console.warn(`  ! ${w}`);
+    reportWarnings(score.warnings);
     console.log(
       `✔ ${output}  (${score.parts.length} part(s), ${score.measures.length} measures, ${Buffer.byteLength(xml)} bytes)`,
     );

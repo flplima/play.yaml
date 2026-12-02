@@ -149,6 +149,22 @@ check('agents: the command writes AGENTS.md twice with the same result, and --pr
   }
 });
 
+check('play-yaml prints compiler warnings on stderr and keeps --json stdout pure', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'play-yaml-warn-'));
+  try {
+    const score = path.join(dir, 'x.play.yaml');
+    fs.writeFileSync(score, 'play: "c zz# e f"\n');
+    const bin = path.join(__dirname, 'dist/export.js');
+    const json = spawnSync(process.execPath, [bin, '-i', score, '--json'], { encoding: 'utf8' });
+    assert.match(json.stderr, /^ {2}! .*unknown token "zz#"/m);
+    assert.strictEqual(JSON.parse(json.stdout).warnings.length, 1);
+    const mid = spawnSync(process.execPath, [bin, '-i', score, '-o', path.join(dir, 'x.mid')], { encoding: 'utf8' });
+    assert.match(mid.stderr, /^ {2}! .*unknown token "zz#"/m);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 if (failed.length) {
   console.error(`\n${failed.length} failed, ${passed} passed`);
   process.exit(1);

@@ -1,5 +1,5 @@
 /**
- * agents-block.ts — the marked pointer block `play-yaml-agents` keeps in a
+ * agents-block.ts - the marked pointer block `play-yaml-agents` keeps in a
  * project's AGENTS.md. Pure text in, text out, so the tests need no disk.
  */
 
@@ -16,7 +16,7 @@ export function pointerBlock(rulesPath: string = RULES_PATH): string {
     '## play.yaml scores',
     '',
     `Before you write or edit a \`.play.yaml\` score, read \`${rulesPath}\`.`,
-    'Compile every score before you hand it over: `npx play-yaml -i <score> --json`.',
+    'Compile every score with `npx play-yaml -i <score> --json` and fix every warning.',
     BLOCK_END,
   ].join('\n');
 }
