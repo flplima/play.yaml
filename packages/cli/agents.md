@@ -1,9 +1,8 @@
 # Writing play.yaml scores: rules for coding agents
 
-play.yaml is a YAML score format. A `.play.yaml` file compiles to MIDI,
-sheet music (PDF, MusicXML) and live playback. You write the file, the
-compiler checks it. Follow these rules and do not invent syntax: if a form
-is not in this file, it is not in the language.
+play.yaml is a YAML score format that compiles to MIDI, sheet music (PDF,
+MusicXML) and live playback. Do not invent syntax: if a form is not in
+this file, it is not in the language.
 
 ## The one thing to remember
 
@@ -24,9 +23,8 @@ play: |
   d d c ~
 ```
 
-- The document itself is a track. Defaults: 80 bpm, 4/4, piano, octave 4.
-- `~` is a rest. `_` holds the note before it.
-- Save as `name.play.yaml`.
+The document itself is a track. Defaults: 80 bpm, 4/4, piano, octave 4.
+`~` is a rest, `_` holds the note before it. Save as `name.play.yaml`.
 
 ## A waltz, start to finish
 
@@ -87,10 +85,9 @@ tracks:
 | `seed` | drives every random feature (default 1) |
 | `set` | patches several props at once (`g lydian, octave 2`) |
 
-- A track inherits every prop from its parent except `play`.
-- Top-level props (`tempo`, `preset`, `octave`, ...) are shared by all tracks.
+- A track inherits every prop from its parent except `play`, so top-level
+  props are shared by all tracks. With one track, put `play` at the top.
 - A key the compiler does not know is an error. A typo gets a hint.
-- With one track, put `play` at the top and skip `tracks`.
 - Sounds: `piano`, `epiano`, `pad`, `lead`, `bass`, `violin`, `viola`, `cello`,
   `harp`, `flute`, `oboe`, `clarinet`, `bassoon`, `trumpet`, `horn`,
   `trombone`, `tuba`, `choir`, `vibraphone`, `timpani`, and the sections
@@ -139,7 +136,7 @@ play:
 always an octave.
 
 - Note names are lowercase. A capitalised word is read as a chord symbol,
-  so `A-` and `C4` stay silent.
+  so `A-` and `C4` warn and sound nothing.
 - A bare `f` is the note F, never forte. Write `forte` for the dynamic.
 - Chord qualities: `m` `dim` `aug` `sus2` `sus4` `5` `6` `m6` `69` `7`
   `maj7` `m7` `mM7` `dim7` `m7b5` `7sus4` `aug7` `9` `maj9` `m9` `add9`
@@ -198,8 +195,7 @@ play:
   - "c _ _ ~"
 ```
 
-- A hairpin with `over 2` spans the next two bars.
-- If every token of a string reads as a note, it is a bar, not a mark.
+- `over 2` spans the next two bars. If every token of a string reads as a note, it is a bar, not a mark.
   Use `set:` when in doubt.
 - Dynamics (`piano`) and volume (`fade out`) are different: `piano` is how
   hard it is played, `fade out` pulls the channel down.
@@ -214,8 +210,7 @@ play:
 | set tempo mid-song | `- set: tempo 120` (snaps at once) or a word: `- set: allegro` |
 | ramp to a tempo | `- set: tempo 60 over 2` |
 | slow down | `ritardando`, `rallentando`, `allargando`, each with `to` and `over` |
-| speed up | `accelerando`, `stringendo` |
-| back to the start | `a tempo` |
+| speed up, or back | `accelerando`, `stringendo`; `a tempo` returns to the start |
 | change meter | a bare `2/4` or `measure 2/4` as a `set:` item |
 
 Tempo words: `grave` `largo` `lento` `adagio` `andante` `moderato`
@@ -330,7 +325,7 @@ tracks:
   (`sd<<` is softer), `_` lets a cymbal ring.
 - A `~` suffix rolls a hit: `sd~` is a snare roll, `[sd sd]~` a flam.
 - Kits: `acoustic` and `percussion` are sampled, `808` is synthesized.
-- Give each limb its own track (kick and snare, hats) so bars stay short.
+  Give each limb its own track (kick and snare, hats) to keep bars short.
 
 ## Generators
 
@@ -385,70 +380,62 @@ tracks:
 
 ## Mistakes to avoid
 
-Most of these compile with no error and sound wrong. Check the notes after
-you compile (see the next section).
+The compiler prints a `  ! ...` warning for most of these. Where it says
+"no warning", only the notes can tell you (see the next section).
 
-| you wrote (from) | what happens | write this |
+| you wrote (from) | what the compiler does | write this |
 |---|---|---|
-| `bd*2`, `c*2` (Tidal) | the word is unknown, so it is a silent rest | repeat the token: `bd bd`, or `{bd bd}` to share one slot |
-| `bd(3,8)` (Tidal euclid) | unknown word, silent | `- spread: {steps: 8, bd: 3}` |
-| `c?`, `c!`, `c@3` (Tidal) | unknown words, silent | write the bar out, or use `chance` and `alternate:` |
-| `<c d> e` (Tidal) | `<c` is unknown and rests, `d>` is an accent | write each bar, or `alternate:` |
-| `[c d e]` to split a beat | `[ ]` is a chord, all notes at once | `{c d e}` |
-| `c, d, e` (commas) | `c,` is unknown, the bar is silent | spaces only |
-| `c4 d8 e8 f4` (LilyPond) | `4` and `8` are octaves, not lengths | count tokens: `c {d e} f` |
-| `c2 d2` (ABC) | octave 2 notes, not half notes | `c: d:` or `c _ d _` |
-| `dynamic: mf` or `f` | error | `mezzoforte`, `forte` |
-| `C D E F` | capitals are chords, so this is four chords | lowercase `c d e f` |
-| `A-`, `C4` as notes | capitalised, so silent | `a`, `c4` |
-| `c d e [g b` (no `]`) | the bar loses its tail, no error | close every bracket |
-| `- 1: c d: e f` | YAML misreads the colon | quote it: `- 1: "c d: e f"` |
-| `tempo: 120bpm`, `tempo: andante` | stored as text, not a number | `tempo: 120`, or `- set: andante` |
-| 16 tokens in one 4/4 bar | the notes are squeezed into one bar | 4 or 8 tokens per bar, `{ }` for a fast beat |
+| `bd*2` in a kit (Tidal) | warns `unknown token "bd*2"`, silent | repeat it: `bd bd`, or `{bd bd}` for one slot |
+| `bd(3,8)` (Tidal euclid) | warns `unknown token`, silent | `- spread: {steps: 8, bd: 3}` |
+| `c?`, `c!`, `c@3` (Tidal) | warns `unknown token`, silent | write the bar out, or `chance` and `alternate:` |
+| `<c d> e` (Tidal) | warns `unknown token "<c"`, `d>` is an accent | write each bar, or `alternate:` |
+| `[c d e]` to split a beat | no warning: `[ ]` is a chord | `{c d e}` |
+| `c, d, e` (commas) | no warning, the bar is empty | spaces only |
+| `c4 d8 e8 f4` (LilyPond) | no warning: `4` and `8` are octaves | count tokens: `c {d e} f` |
+| `c2 d2` (ABC) | no warning: octave 2 notes | `c: d:` or `c _ d _` |
+| `dynamic: mf` or `f` | error, names the word to write | `mezzoforte`, `forte` |
+| `C D E F` | no warning: four chords | lowercase `c d e f` |
+| `A-`, `C4` | warns `a capital starts a chord`, silent | `a`, `c4` |
+| `c d e [g b` (no `]`) | warns `unknown token "[g b"`, silent | close every bracket |
+| bar with `[`, `{` or `:` in a list, unquoted | YAML may misread it | quote it: `- 1: "c d: e f"` |
+| `tempo: 120bpm`, `tempo: andante` | no warning, the tempo is text | `tempo: 120`, or `- set: andante` |
+| 16 tokens in one 4/4 bar | no warning: sixteenth notes | 4 or 8 tokens, `{ }` for a fast beat |
 
-- The tokens in a bar never need to match the time signature. They always
-  fill the bar. `measure: 3/4` with eight tokens is eight eighths in 3
-  beats.
-- Unknown words become silent rests with no warning. If a bar has fewer
-  notes than you wrote, look for a stray symbol glued to a token.
+- Tokens never need to match the time signature. They always fill the bar:
+  `measure: 3/4` with eight tokens is eight eighths in 3 beats.
+- A warning ending in `silent` means that token sounds nothing. Fix the
+  token, do not ignore the line.
 
 ## Check your work
 
-The commands below ship in this package. Use `npx` to run them.
+These commands ship in this package. Run them with `npx`.
 
-1. Compile and see the notes. This is the real check.
+1. Compile. Warnings print on stderr as `  ! ...`, an error as one line
+   with exit 1. Stdout stays pure JSON.
 
    ```bash
    npx play-yaml -i score.play.yaml --json
    ```
 
-   Look at `bpm`, `measureBeats`, `lengthBeats` (a whole number of bars?)
-   and each track's `timeline` (right pitches, right count). An error is
-   printed as one line and exits 1.
+2. **A score is done only when no `!` line prints and `.warnings` in the
+   JSON is empty** (`... --json | jq .warnings`).
+3. Then read the notes, for the cases with no warning: `bpm`,
+   `measureBeats`, `lengthBeats` (a whole number of bars?) and each
+   track's `timeline` (right pitches, right count).
+4. Write the file: `npx play-yaml -i score.play.yaml -o score.mid`, or
+   `-o score.musicxml` / `-o score.pdf` for sheet music.
 
-2. Write the sheet music. This also prints compiler warnings (`  ! ...`)
-   that the MIDI path does not.
-
-   ```bash
-   npx play-yaml -i score.play.yaml -o score.musicxml
-   ```
-
-3. Write the MIDI: `npx play-yaml -i score.play.yaml -o score.mid`
-
-If you transcribe a piece from a reference MIDI file you may use (public
-domain only):
+To transcribe a piece from a reference MIDI (public domain only):
 
 ```bash
 npx play-yaml-import song.mid -o song.play.yaml --verify
-# ... missing 0 extra 0 ... | EXACT
 npx play-yaml-fidelity song.play.yaml song.mid
 ```
 
-- `--verify` proves the import lost no note. `missing 0 extra 0` is the goal.
-- `play-yaml-fidelity` grades a score 0 to 100 against a reference and lists
-  the weakest bars. Aim for 92 or more, fix the weakest bars, run it again.
-- `play-yaml-play score.play.yaml` plays a score through the speakers.
-- Fix every warning before you hand a score over.
+- `--verify` proves the import lost no note: `missing 0 extra 0`.
+- `play-yaml-fidelity` grades 0 to 100 and lists the weakest bars. Aim
+  for 92 or more, fix those bars, run it again.
+- `play-yaml-play score.play.yaml` plays through the speakers.
 
 ## Copyright
 
@@ -459,7 +446,5 @@ music out of commits.
 
 ## Style
 
-- Open with a comment: what it is, the key, the source.
-- Melody around octave 4 or 5, bass around 2. Set `dynamic` on every track.
-- Start small, compile, then add one thing at a time. Copy from the repo's
-  `examples/` (`twinkle`, `drum-lab`, `generative-lab`).
+- Open with a comment: what it is, the key, the source. Set `dynamic` on
+  every track. Melody at octave 4 or 5, bass at 2. Start small.

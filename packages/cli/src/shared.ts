@@ -13,9 +13,16 @@ export function loadDoc(file: string): SongDoc {
   return /\.ya?ml$/i.test(file) ? parseYaml(text) : JSON.parse(text);
 }
 
-/** Read and compile a `.play.yaml` (or `.json`) score; compileDoc rejects a document with nothing to play. */
+/** Print the compiler's warnings, one `  ! ...` line each, on stderr so stdout stays clean for `--json`. */
+export function reportWarnings(warnings: readonly string[] | undefined): void {
+  for (const w of warnings ?? []) console.warn(`  ! ${w}`);
+}
+
+/** Read and compile a `.play.yaml` (or `.json`) score, reporting its warnings; compileDoc rejects a document with nothing to play. */
 export function loadScore(file: string): CompiledSong {
-  return compileDoc(loadDoc(file));
+  const song = compileDoc(loadDoc(file));
+  reportWarnings(song.warnings);
+  return song;
 }
 
 /** One flag: its spellings and what it stores. */
