@@ -18,6 +18,7 @@ import { alignPerformance, songAlignInput, barAt, AlignInput } from './src/align
 import { notateMeasures, separateVoices } from './src/notate';
 import { SourceRange, YamlError, parseYaml, parseYamlWithSource } from './src/yaml';
 import { CompileError, errorDiagnostic } from './src/diagnostics';
+import { EditError, TextEdit, applyEdits, getValueRange, pathAt, removeKey, setValue } from './src/edit';
 import { tempoSegments, beatsToSeconds, secondsToBeats, TempoSegment } from './src/time';
 import { panicMessages } from './src/midiPanic';
 import { DEFAULT_CONTROLS, DEFAULT_GATE, PRESET_PROGRAMS, controlValue, presetProgram } from './src/vocabulary';
@@ -1368,6 +1369,204 @@ check('a block-scalar play: the warning finds its bar line', () => {
   const song = compileDoc(doc, { source });
   assert.strictEqual(textAt(src, song.diagnostics![0].range), 'qq');
   assert.strictEqual(song.diagnostics![0].range!.start.line, 3);
+});
+
+console.log('\nwrite-back (setValue / removeKey / pathAt):');
+/** Apply `edit` to `src` and return the new text. */
+const edited = (src: string, edits: TextEdit[]) => applyEdits(src, edits);
+check('setValue replaces a number and keeps the comment and its spacing', () => {
+  const src = 'title: Song\ntempo: 90    # slow\nmeasure: 3/4\n';
+  const edits = setValue(src, ['tempo'], 120);
+  assert.deepStrictEqual(edits, [{ from: src.indexOf('90'), to: src.indexOf('90') + 2, insert: '120' }]);
+  assert.strictEqual(edited(src, edits), 'title: Song\ntempo: 120    # slow\nmeasure: 3/4\n');
+  assert.strictEqual(edited(src, setValue(src, ['tempo'], 72.5)), 'title: Song\ntempo: 72.5    # slow\nmeasure: 3/4\n');
+});
+check('setValue keeps a string\'s quotes, and quotes a plain one only when it must', () => {
+  const src = 'title: "Old"\ncomposer: \'Bach\'\nkey: c major # tonic\n';
+  assert.strictEqual(edited(src, setValue(src, ['title'], 'New')), 'title: "New"\ncomposer: \'Bach\'\nkey: c major # tonic\n');
+  assert.strictEqual(edited(src, setValue(src, ['composer'], "J. S. Bach's")), 'title: "Old"\ncomposer: \'J. S. Bach\'\'s\'\nkey: c major # tonic\n');
+  assert.strictEqual(edited(src, setValue(src, ['key'], 'g minor')), 'title: "Old"\ncomposer: \'Bach\'\nkey: g minor # tonic\n');
+  // Plain text that would read as a comment, a number or a boolean gets quotes.
+  assert.strictEqual(edited(src, setValue(src, ['key'], 'a # b')), 'title: "Old"\ncomposer: \'Bach\'\nkey: "a # b" # tonic\n');
+  assert.strictEqual(edited(src, setValue(src, ['key'], '12')), 'title: "Old"\ncomposer: \'Bach\'\nkey: "12" # tonic\n');
+  assert.strictEqual(edited(src, setValue(src, ['key'], 'true')), 'title: "Old"\ncomposer: \'Bach\'\nkey: "true" # tonic\n');
+  // A number replacing a quoted string is written as a number.
+  assert.strictEqual(edited(src, setValue(src, ['title'], 3)), 'title: 3\ncomposer: \'Bach\'\nkey: c major # tonic\n');
+  assert.throws(() => setValue(src, ['title'], NaN), EditError);
+});
+check('setValue in a nested track, in a flow mapping, in a list, and after an empty key', () => {
+  const src = 'tracks:\n  piano:\n    preset: piano\n    velocity: 80\n    play:\n      - "c d e f"\n  harp: { preset: harp, channel: 5 }\nempty:\n';
+  assert.strictEqual(edited(src, setValue(src, ['tracks', 'piano', 'velocity'], 96)), src.replace('velocity: 80', 'velocity: 96'));
+  assert.strictEqual(edited(src, setValue(src, ['tracks', 'harp', 'channel'], 6)), src.replace('channel: 5', 'channel: 6'));
+  assert.strictEqual(edited(src, setValue(src, ['tracks', 'harp', 'preset'], 'a, b')), src.replace('preset: harp', 'preset: "a, b"'));
+  assert.strictEqual(edited(src, setValue(src, ['tracks', 'piano', 'play', 0], 'g a b c')), src.replace('"c d e f"', '"g a b c"'));
+  assert.strictEqual(edited(src, setValue(src, ['empty'], 4)), src.replace('empty:\n', 'empty: 4\n'));
+});
+check('setValue refuses a mapping, a block scalar, a missing parent and a list item that isn\'t there', () => {
+  const src = 'tracks:\n  piano:\n    play: |\n      c d e f\n';
+  assert.throws(() => setValue(src, ['tracks', 'piano'], 1), /holds a mapping/);
+  assert.throws(() => setValue(src, ['tracks', 'piano', 'play'], 'x'), /block scalar/);
+  assert.throws(() => setValue(src, ['tracks', 'violin', 'velocity'], 80), /tracks\.violin does not exist/);
+  assert.throws(() => setValue('play:\n  - "c"\n', ['play', 3], 'd'), /doesn't add list items/);
+});
+check('setValue adds a missing key with the siblings\' indent: before play:, in flow, CRLF, 4 spaces', () => {
+  const two = 'tracks:\n  piano:\n    preset: piano\n    # the tune\n    play:\n      - "c"\n';
+  assert.strictEqual(edited(two, setValue(two, ['tracks', 'piano', 'velocity'], 80)),
+    'tracks:\n  piano:\n    preset: piano\n    velocity: 80\n    # the tune\n    play:\n      - "c"\n');
+  // Only block siblings: above the first one and the comment that names it.
+  const blocks = 'tracks:\n  piano:\n    # the tune\n    play:\n      - "c"\n';
+  assert.strictEqual(edited(blocks, setValue(blocks, ['tracks', 'piano', 'velocity'], 80)),
+    'tracks:\n  piano:\n    velocity: 80\n    # the tune\n    play:\n      - "c"\n');
+  // Scalars after blocks: the document has no such order, so the end.
+  const mixed = 'tempo: 90\ntracks:\n  a: { play: "c" }\ntitle: x # end\n';
+  assert.strictEqual(edited(mixed, setValue(mixed, ['key'], 'd major')), mixed + 'key: d major\n');
+  const four = 'tracks:\r\n    piano:\r\n        preset: piano\r\n        play:\r\n            - "c"\r\n';
+  assert.strictEqual(edited(four, setValue(four, ['tracks', 'piano', 'velocity'], 80)),
+    'tracks:\r\n    piano:\r\n        preset: piano\r\n        velocity: 80\r\n        play:\r\n            - "c"\r\n');
+  const flow = 'tracks:\n  snare: { kit: acoustic }\n  harp: {preset: harp,channel: 5}\n';
+  assert.strictEqual(edited(flow, setValue(flow, ['tracks', 'snare', 'velocity'], 70)),
+    'tracks:\n  snare: { kit: acoustic, velocity: 70 }\n  harp: {preset: harp,channel: 5}\n');
+  assert.strictEqual(edited(flow, setValue(flow, ['tracks', 'harp', 'velocity'], 70)),
+    'tracks:\n  snare: { kit: acoustic }\n  harp: {preset: harp,channel: 5,velocity: 70}\n');
+  const nested = 'tracks:\n  v: { preset: violas, controls: { playmode: 20 } }\n';
+  assert.strictEqual(edited(nested, setValue(nested, ['tracks', 'v', 'controls', 'sordino'], 1)),
+    'tracks:\n  v: { preset: violas, controls: { playmode: 20, sordino: 1 } }\n');
+});
+check('setValue adds a key to an empty parent, a list item, a file without a final newline, an empty file', () => {
+  const empty = 'tempo: 90\ntracks:\n    piano:\n';
+  assert.strictEqual(edited(empty, setValue(empty, ['tracks', 'piano', 'velocity'], 80)), empty + '        velocity: 80\n');
+  const item = 'play:\n  - "c d"\n  - tempo: 90\n  - "e f"\n';
+  assert.strictEqual(edited(item, setValue(item, ['play', 1, 'set'], 'legato')), 'play:\n  - "c d"\n  - tempo: 90\n    set: legato\n  - "e f"\n');
+  assert.strictEqual(edited('tempo: 90', setValue('tempo: 90', ['key'], 'c')), 'tempo: 90\nkey: c');
+  assert.strictEqual(edited('# just a comment\n', setValue('# just a comment\n', ['tempo'], 90)), '# just a comment\ntempo: 90\n');
+});
+check('removeKey takes a key\'s line or block, never the comment or blank line beside it', () => {
+  const src = '# head\ntitle: x # own\n\ntempo: 90\n# about tracks\ntracks:\n  a:\n    play:\n      - "c" # bar 1\n      # more\n      - "d"\n\n  b: { velocity: 3 }\nkey: c\n';
+  assert.strictEqual(edited(src, removeKey(src, ['title'])), src.replace('title: x # own\n', ''));
+  assert.strictEqual(edited(src, removeKey(src, ['tempo'])), src.replace('tempo: 90\n', ''));
+  assert.strictEqual(edited(src, removeKey(src, ['key'])), src.replace('key: c\n', ''));
+  assert.strictEqual(edited(src, removeKey(src, ['tracks', 'a'])),
+    '# head\ntitle: x # own\n\ntempo: 90\n# about tracks\ntracks:\n\n  b: { velocity: 3 }\nkey: c\n');
+  assert.strictEqual(edited(src, removeKey(src, ['tracks', 'a', 'play'])).includes('tracks:\n  a:\n\n  b:'), true);
+  assert.strictEqual(edited('a: 1\r\nb: 2\r\nc: 3\r\n', removeKey('a: 1\r\nb: 2\r\nc: 3\r\n', ['b'])), 'a: 1\r\nc: 3\r\n');
+});
+check('removeKey: the only key leaves an empty value; in flow, one comma goes', () => {
+  const only = 'tempo: 90\ntracks:\n  piano:\n    velocity: 80\n';
+  assert.strictEqual(edited(only, removeKey(only, ['tracks', 'piano', 'velocity'])), 'tempo: 90\ntracks:\n  piano:\n');
+  assert.strictEqual(parseYaml(edited(only, removeKey(only, ['tracks', 'piano', 'velocity']))).tracks.piano, null);
+  assert.strictEqual(edited('tempo: 90\n', removeKey('tempo: 90\n', ['tempo'])), '');
+  const flow = 'a: { x: 1, y: 2, z: 3 }\nb: { only: 1 } # c\n';
+  assert.strictEqual(edited(flow, removeKey(flow, ['a', 'x'])), 'a: { y: 2, z: 3 }\nb: { only: 1 } # c\n');
+  assert.strictEqual(edited(flow, removeKey(flow, ['a', 'y'])), 'a: { x: 1, z: 3 }\nb: { only: 1 } # c\n');
+  assert.strictEqual(edited(flow, removeKey(flow, ['a', 'z'])), 'a: { x: 1, y: 2 }\nb: { only: 1 } # c\n');
+  assert.strictEqual(edited(flow, removeKey(flow, ['b', 'only'])), 'a: { x: 1, y: 2, z: 3 }\nb: # c\n');
+  // The first key of a list item: the next key moves up onto the dash.
+  const item = 'play:\n  - tempo: 90\n    set: legato\n  - only: 1\n';
+  assert.strictEqual(edited(item, removeKey(item, ['play', 0, 'tempo'])), 'play:\n  - set: legato\n  - only: 1\n');
+  assert.strictEqual(edited(item, removeKey(item, ['play', 0, 'set'])), 'play:\n  - tempo: 90\n  - only: 1\n');
+  assert.strictEqual(edited(item, removeKey(item, ['play', 1, 'only'])), 'play:\n  - tempo: 90\n    set: legato\n  -\n');
+  assert.throws(() => removeKey(item, ['play', 0, 'nope']), EditError);
+});
+check('anchors and aliases: an edit that would reach a repeat is refused', () => {
+  const src = 'a: &m { tempo: 90 }\nb: *m\nplay:\n  - 1: &theme "c d e d"\n  - 2: *theme\n  - 3: &solo "e"\n';
+  assert.throws(() => setValue(src, ['b', 'tempo'], 80), /b is an alias \(\*m\)/);
+  assert.throws(() => setValue(src, ['a', 'tempo'], 80), /a is anchored \(&m\)/);
+  assert.throws(() => setValue(src, ['play', 1, '2'], 'g'), /alias/);
+  assert.throws(() => setValue(src, ['play', 0, '1'], 'g'), /anchored \(&theme\) and repeated by \*theme/);
+  assert.throws(() => removeKey(src, ['a']), /anchored/);
+  // An anchor nothing repeats is just a value.
+  assert.strictEqual(edited(src, setValue(src, ['play', 2, '3'], 'f')), src.replace('&solo "e"', '&solo "f"'));
+});
+check('the safety net throws instead of returning an edit that changes anything else', () => {
+  // A key written twice: the second wins, so removing its line would bring
+  // the first one back. The re-parse sees that and refuses.
+  const twice = 'a: 1\nb: 2\na: 3\n';
+  assert.throws(() => removeKey(twice, ['a']), /would change more than that value; nothing was written/);
+  assert.doesNotThrow(() => removeKey(twice, ['a'], { verify: false }), 'verify: false skips the check');
+  assert.strictEqual(edited(twice, setValue(twice, ['a'], 4)), 'a: 1\nb: 2\na: 4\n');
+  assert.throws(() => setValue('a: 1\n', ['a'], 2, { source: parseYamlWithSource('a: 2\n').source }), /different text/);
+});
+check('pathAt finds the key or value under an offset, not whitespace or punctuation', () => {
+  const src = 'tempo: 90\ntracks:\n  piano: { velocity: 80 }\n  lead:\n    play:\n      - 3: "c d"   # x\n';
+  const at = (needle: string, plus = 0) => pathAt(src, src.indexOf(needle) + plus);
+  assert.deepStrictEqual(at('90'), { path: ['tempo'], kind: 'value', range: parseYamlWithSource(src).source.value(['tempo']), value: 90 });
+  assert.deepStrictEqual(at('90', 2)?.path, ['tempo'], 'the end of a value counts');
+  assert.deepStrictEqual(at('tempo', 2)?.kind, 'key');
+  assert.deepStrictEqual(at('80')?.path, ['tracks', 'piano', 'velocity']);
+  assert.deepStrictEqual(at('velocity')?.kind, 'key');
+  assert.deepStrictEqual(at('"c d"', 2)?.path, ['tracks', 'lead', 'play', 0, '3']);
+  assert.strictEqual(at('"c d"', 2)?.value, 'c d');
+  assert.strictEqual(at('# x'), undefined);
+  assert.strictEqual(at('{'), undefined);
+  assert.strictEqual(pathAt(src, src.indexOf('   #') + 1), undefined);
+  assert.strictEqual(pathAt('', 0), undefined);
+  const alias = 'a: &m "c"\nb: *m\n';
+  assert.strictEqual(pathAt(alias, alias.indexOf('*m')), undefined);
+  assert.deepStrictEqual(getValueRange(src, ['tracks', 'piano', 'velocity'])?.start.column, 22);
+});
+check('every bundled score: setValue on a scalar changes that value and no other byte', () => {
+  const root = path.join(__dirname, '../..');
+  const files = fs.readdirSync(path.join(root, 'examples')).filter((f) => f.endsWith('.play.yaml')).map((f) => `examples/${f}`);
+  for (const dir of fs.readdirSync(path.join(root, 'songs')).sort()) {
+    if (!fs.statSync(path.join(root, 'songs', dir)).isDirectory()) continue;
+    for (const f of fs.readdirSync(path.join(root, 'songs', dir)).filter((f) => f.endsWith('.play.yaml'))) files.push(`songs/${dir}/${f}`);
+  }
+  assert.ok(files.length >= 10);
+  // A re-parse per path: every path of the small files, an even spread of
+  // 30 in the big ones, so the suite stays fast (about two seconds).
+  const PER_FILE = 30;
+  let tried = 0;
+  for (const file of files) {
+    const src = fs.readFileSync(path.join(root, file), 'utf8');
+    const { doc, source } = parseYamlWithSource(src);
+    const paths: (string | number)[][] = [];
+    const seen = new Set<object>();
+    const collect = (node: any, at: (string | number)[]) => {
+      if (seen.has(node)) return;
+      seen.add(node);
+      for (const k of Array.isArray(node) ? node.map((_: unknown, i: number) => i) : Object.keys(node)) {
+        const range = source.valueIn(node, k);
+        if (range && src[range.start.offset] === '*') continue; // an alias
+        if (node[k] && typeof node[k] === 'object') collect(node[k], [...at, k]);
+        else paths.push([...at, k]);
+      }
+    };
+    collect(doc, []);
+    const step = Math.max(1, paths.length / PER_FILE);
+    for (let p = 0; p < paths.length; p += step) {
+      const at = paths[Math.floor(p)];
+      const old = at.reduce((n: any, k) => n[k], doc);
+      const range = source.value(at);
+      const tricky = Math.floor(p) % 2 === 1;
+      const next = typeof old === 'number' ? old + 1 : typeof old === 'boolean' ? !old : old === null ? 1
+        : tricky ? `${old} # z, y` : `${old}z`;
+      let edits: TextEdit[];
+      try {
+        edits = setValue(src, at, next, { source, verify: false });
+      } catch (error) {
+        assert.ok(error instanceof EditError && /anchored|block scalar/.test(error.message), `${file} ${at.join('.')}: ${error}`);
+        continue;
+      }
+      tried++;
+      assert.strictEqual(edits.length, 1);
+      const [{ from, to, insert }] = edits;
+      if (range) assert.deepStrictEqual([from, to], [range.start.offset, range.end.offset], `${file} ${at.join('.')}: only the value's text`);
+      const out = applyEdits(src, edits);
+      assert.strictEqual(out.slice(0, from) + out.slice(from + insert.length), src.slice(0, from) + src.slice(to));
+      const want = JSON.parse(JSON.stringify(doc));
+      at.slice(0, -1).reduce((n: any, k) => n[k], want)[at[at.length - 1]] = next;
+      assert.deepStrictEqual(parseYaml(out), want, `${file} ${at.join('.')}: the document changed elsewhere`);
+      // Writing the old value back gives the file back, byte for byte, when
+      // it was written the plain way.
+      if (!tricky && range && typeof old !== 'boolean') {
+        const raw = src.slice(range.start.offset, range.end.offset);
+        const canonical = typeof old === 'number' ? String(old)
+          : raw[0] === '"' ? JSON.stringify(old) : raw[0] === "'" ? `'${String(old).replace(/'/g, "''")}'` : old;
+        if (raw === canonical) assert.strictEqual(applyEdits(out, setValue(out, at, old, { verify: false })), src, `${file} ${at.join('.')}: back`);
+      }
+    }
+  }
+  assert.ok(tried > 400, `only ${tried} edits tried`);
 });
 
 console.log('\nset patches on tracks and directives:');
