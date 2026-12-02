@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@breezystack/lamejs": "^1.2.7",
+    "@codemirror/commands": "^6.10.4",
     "@codemirror/lang-yaml": "^6.1.1",
     "@codemirror/language": "^6.12.4",
     "@codemirror/lint": "^6.9.7",

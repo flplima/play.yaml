@@ -3,7 +3,7 @@ import CodeMirror from '@uiw/react-codemirror';
 import { linter, lintGutter } from '@codemirror/lint';
 import { yaml } from '@codemirror/lang-yaml';
 import type { EditorView } from '@codemirror/view';
-import { parseYamlWithSource, compileDoc, errorDiagnostic, CompiledSong, encodeMidi } from '@play.yaml/core';
+import { compileDoc, errorDiagnostic, CompiledSong, encodeMidi } from '@play.yaml/core';
 import type { Diagnostic } from '@play.yaml/core';
 import {
   ChevronDown,
@@ -47,6 +47,8 @@ import { encodeMp3, renderSong } from './render';
 import { renderScore, scoreXml } from './score';
 import { buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
 import { revealRange, showDiagnostics } from './diagnostics';
+import { parseScore } from './parseScore';
+import { scrubNumbers } from './scrub';
 import DiagnosticsStatus from './DiagnosticsStatus';
 import { playingNoteExtension, setPlayhead, setPlayingNotes } from './highlight';
 import { PageTurner } from './pageTurn';
@@ -74,7 +76,7 @@ type Source =
 /** One parse with the source table, one compile: errors and warnings come back with their ranges. */
 function compile(text: string): { song: CompiledSong | null; diagnostics: Diagnostic[] } {
   try {
-    const { doc, source } = parseYamlWithSource(text);
+    const { doc, source } = parseScore(text);
     const song = compileDoc(doc, { source });
     return { song, diagnostics: song.diagnostics ?? song.warnings.map((message) => ({ severity: 'warning' as const, message })) };
   } catch (err) {
@@ -135,6 +137,7 @@ export default function App() {
   }, []);
   const [dirty, setDirty] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  const extensions = useMemo(() => [...editorExtensions, scrubNumbers(setStatus)], []);
   // A status line is news, not state: it clears itself after a few seconds.
   // A running job ("Rendering MP3...") waits for the status that replaces it,
   // and a failure stays until the next action.
@@ -849,7 +852,7 @@ export default function App() {
               theme={gruvboxEditorTheme}
               height="100%"
               style={{ height: '100%' }}
-              extensions={editorExtensions}
+              extensions={extensions}
               onUpdate={(update) => {
                 if (update.focusChanged) setEditorFocused(update.view.hasFocus);
               }}
