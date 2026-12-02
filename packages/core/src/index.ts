@@ -5,6 +5,7 @@ export * from './tokens';
 export * from './generate';
 export * from './song';
 export * from './yaml';
+export * from './edit';
 export * from './exporter';
 export * from './fidelity';
 export * from './align';
