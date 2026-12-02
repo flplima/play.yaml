@@ -8,6 +8,9 @@ Sound on!
 
 Try it in your browser: **[flplima.github.io/play.yaml](https://flplima.github.io/play.yaml/)**
 
+In its editor, drag the grip beside a number like `tempo: 72` and you hear the change while the song plays.
+Shift steps ×10, Alt ÷10, and with the cursor in the number Alt+= and Alt+- do the same from the keyboard.
+
 ## a taste of the syntax
 
 > [!WARNING]
