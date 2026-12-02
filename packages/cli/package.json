@@ -7,9 +7,14 @@
   "bin": {
     "play-yaml": "./dist/export.js",
     "play-yaml-play": "./dist/cli.js",
+    "play-yaml-agents": "./dist/agents.js",
     "play-yaml-fidelity": "./dist/fidelity.js",
     "play-yaml-import": "./dist/import-midi.js"
   },
+  "files": [
+    "dist",
+    "agents.md"
+  ],
   "exports": {
     ".": {
       "import": "./dist/index.js",

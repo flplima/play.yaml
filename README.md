@@ -49,6 +49,17 @@ tracks:
 
 There is a lot more: sections and song form, rubato, bow and pedal techniques, drum rolls, euclidean rhythms. The full tour is in [docs/reference.md](docs/reference.md).
 
+## write it with your coding agent
+
+The CLI ships a rules file, `agents.md`, that teaches an agent the format and how to check its work. One command adds a short pointer to your project's `AGENTS.md`:
+
+```bash
+npm install @play.yaml/cli
+npx play-yaml-agents          # run it again any time; it only touches its own block
+```
+
+`npx play-yaml-agents --print` prints the rules file itself.
+
 ## how it compares
 
 ### score and live coding tools

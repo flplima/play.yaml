@@ -13,6 +13,8 @@ You do not need to hide that an agent wrote your code or your song transcription
 - **Musical fidelity grading (`play-yaml-fidelity`)**: scores a `.play.yaml` arrangement from 0 to 100 against a reference `.mid` file and prints the weakest bars so your agent can fix them in a loop.
 - **Deterministic golden tests**: every example and song is pinned in `packages/core/examples.golden.json`.
 
+If your agent is writing scores rather than code, `packages/cli/agents.md` is its rulebook (`play-yaml-agents --print` prints it).
+
 If you want to point your agent at an issue right now, give it this prompt:
 
 ```text
