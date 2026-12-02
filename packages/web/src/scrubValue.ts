@@ -24,7 +24,7 @@ const TRACK_NUMBERS: Record<string, NumberSpec> = {
   tempo: { min: 1, step: 1, px: 4 }, // the MIDI export floors it at 1
   velocity: { min: 1, max: 127, step: 1, integer: true, px: 3 },
   velocityRange: { min: 0, max: 127, step: 1, integer: true, px: 3 },
-  gate: { step: 0.01, px: 4 },
+  gate: { min: 0, step: 0.01, px: 4 }, // a note can't be shorter than nothing
   rubato: { min: 0, max: 1, step: 0.05, px: 8 },
   humanize: { min: 0, step: 0.05, px: 8 }, // 0 or less is off
   chance: { min: 0, max: 1, step: 0.05, px: 8 },
