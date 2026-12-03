@@ -280,3 +280,30 @@
     display: none;
   }
 }
+
+/*
+ * A live edit landing (swapFlash.ts, and the timeline's bar): a yellow glow
+ * that fades out, so you see the bar where the music picked up your change.
+ */
+@keyframes swap-flash {
+  from {
+    background-color: color-mix(in srgb, var(--gb-yellow) 45%, transparent);
+    box-shadow: 0 0 12px 2px color-mix(in srgb, var(--gb-yellow) 60%, transparent);
+  }
+  to {
+    background-color: transparent;
+    box-shadow: none;
+  }
+}
+.cm-swap-flash,
+.swap-flash {
+  border-radius: 3px;
+  animation: swap-flash 900ms ease-out forwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cm-swap-flash,
+  .swap-flash {
+    animation: none;
+    outline: 1px solid var(--gb-yellow);
+  }
+}
