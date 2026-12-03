@@ -188,6 +188,167 @@ export function removeKey(src: string, path: SourcePath, options: EditOptions = 
   return finish(w, [edit], path, deleteIn(w.source.doc, path, 0), options);
 }
 
+/**
+ * Put a block mapping's keys in a new order: `order` names every key of the
+ * mapping at `path` once. Each entry moves whole: the comment lines right
+ * above its key (at the key's indent), its key line and block, and comment
+ * lines inside the block after its last value. Blank lines and comments
+ * between entries stay where they are, so the spacing keeps its pattern.
+ * A flow mapping (`{ }`), a mapping inside a list item, or anchors and
+ * aliases among the entries are refused with an `EditError`.
+ */
+export function reorderKeys(src: string, path: SourcePath, order: readonly string[], options: EditOptions = {}): TextEdit[] {
+  const { w, map } = mappingAt(src, path, options);
+  const entries = blockEntries(w, map, path);
+  const keys = entries.map((e) => e.key);
+  if (order.length !== keys.length || new Set(order).size !== order.length || order.some((k) => !keys.includes(k))) {
+    fail(`the new order (${order.join(', ')}) must name each key of ${show(path)} once: ${keys.join(', ')}`);
+  }
+  const byKey = new Map(entries.map((e) => [e.key, e]));
+  const eol = eolOf(src);
+  const last = entries[entries.length - 1];
+  const open = last.to === src.length && !src.endsWith('\n'); // the file ends without a newline
+  const chunk = (k: string) => {
+    const e = byKey.get(k)!;
+    const text = src.slice(e.from, e.to);
+    return text.endsWith('\n') ? text : text + eol;
+  };
+  let out = '';
+  order.forEach((k, i) => {
+    out += chunk(k);
+    if (i < entries.length - 1) out += src.slice(entries[i].to, entries[i + 1].from);
+  });
+  if (open) out = out.replace(/\r?\n$/, '');
+  const edit = { from: entries[0].from, to: last.to, insert: out };
+  const expected = withMapping(w.source.doc, path, 0, (m) => Object.fromEntries(order.map((k) => [k, m[k]])));
+  return finishOrdered(w, [edit], path, expected, options);
+}
+
+/**
+ * Copy the entry at `path` (its key line and block, not the comments above
+ * it) under the key `newKey`, right after the original, with the same blank
+ * lines around it. `newKey` must be new to the mapping. Same refusals as
+ * `reorderKeys`.
+ */
+export function duplicateKey(src: string, path: SourcePath, newKey: string, options: EditOptions = {}): TextEdit[] {
+  if (!path.length) fail('the path is empty: name the key to copy');
+  const parentPath = path.slice(0, -1);
+  const key = String(path[path.length - 1]);
+  const { w, map } = mappingAt(src, parentPath, options);
+  if (!has(map, key)) fail(`${show(path)} is not a key that exists`);
+  if (has(map, newKey)) fail(`${show([...parentPath, newKey])} already exists`);
+  const entries = blockEntries(w, map, parentPath);
+  const i = entries.findIndex((e) => e.key === key);
+  const e = entries[i];
+  const eol = eolOf(src);
+  const keyRange = w.source.keyIn(map, key)!;
+  let copy = keyText(newKey, false) + src.slice(keyRange.end.offset, e.to);
+  copy = src.slice(lineStartOf(src, keyRange.start.offset), keyRange.start.offset) + copy;
+  if (!copy.endsWith('\n')) copy += eol;
+  const blank = (t: string) => /^[ \t]*(\r?\n[ \t]*)*$/.test(t) ? t : '';
+  const after = i + 1 < entries.length ? blank(src.slice(e.to, entries[i + 1].from)) : '';
+  const before = i > 0 ? blank(src.slice(entries[i - 1].to, entries[i].from)) : '';
+  const gap = after || before;
+  let insert = gap + copy;
+  if (e.to === src.length && !src.endsWith('\n')) insert = eol + insert.replace(/\r?\n$/, '');
+  const edit = { from: e.to, to: e.to, insert };
+  const expected = withMapping(w.source.doc, parentPath, 0, (m) => {
+    const out: Record<string, any> = {};
+    for (const k of Object.keys(m)) {
+      out[k] = m[k];
+      if (k === key) out[newKey] = m[k];
+    }
+    return out;
+  });
+  return finishOrdered(w, [edit], parentPath, expected, options);
+}
+
+/** The block mapping at `path` (the document itself when the path is empty). */
+function mappingAt(src: string, path: SourcePath, options: EditOptions): { w: Walked; map: Record<string, any> } {
+  if (!path.length) {
+    const source = sourceFor(src, options.source);
+    if (!isMapping(source.doc)) fail('the document is not a mapping');
+    return { w: { src, source, containers: [source.doc], flows: [false] }, map: source.doc };
+  }
+  const w = walk(src, path, options);
+  const n = path.length;
+  const parent = w.containers[n - 1];
+  const key = path[n - 1];
+  if (!isContainer(parent) || !has(parent, key) || !isMapping(parent[key])) fail(`${show(path)} is not a mapping`);
+  const range = w.source.valueIn(parent, key);
+  if (w.flows[n - 1] || (range && startsFlow(src, range))) fail(`${show(path)} is written in flow style ({ }); only block mappings can be rearranged`);
+  if (range) guardShared(src, range, false, path);
+  return { w, map: parent[key] };
+}
+
+interface Entry {
+  key: string;
+  /** Start of the entry's first line (its leading comments included). */
+  from: number;
+  /** Just past the newline ending its last line (or the end of the text). */
+  to: number;
+}
+
+/** A block mapping's entries in written order, each as whole lines. */
+function blockEntries(w: Walked, map: Record<string, any>, path: SourcePath): Entry[] {
+  const { src, source } = w;
+  const keys = orderedKeys(source, map);
+  if (!keys.length) fail(`${show(path)} has no keys`);
+  const lineOf = (offset: number) => {
+    const start = lineStartOf(src, offset);
+    const nl = newlineAfter(src, offset);
+    return { start, end: nl < src.length ? nl + 1 : src.length, text: src.slice(start, contentEnd(src, nl)) };
+  };
+  const indentOf = (t: string) => t.length - t.trimStart().length;
+  const entries: Entry[] = [];
+  for (const key of keys) {
+    const keyRange = source.keyIn(map, key)!;
+    const lead = src.slice(lineStartOf(src, keyRange.start.offset), keyRange.start.offset);
+    if (/\S/.test(lead)) fail(`${show([...path, key])} does not start its own line; only block mappings can be rearranged`);
+    const valueRange = source.valueIn(map, key);
+    if (valueRange) guardShared(src, valueRange, false, [...path, key]);
+    const indent = lead.length;
+    let from = lineStartOf(src, keyRange.start.offset);
+    const floor = entries.length ? entries[entries.length - 1].to : 0;
+    while (from > floor) {
+      const above = lineOf(from - 1);
+      if (!/^\s*#/.test(above.text) || indentOf(above.text) !== indent) break;
+      from = above.start;
+    }
+    let to = lineOf((valueRange ?? keyRange).end.offset).end;
+    while (to < src.length) {
+      const below = lineOf(to);
+      if (!/^\s*#/.test(below.text) || indentOf(below.text) <= indent) break;
+      to = below.end;
+    }
+    entries.push({ key, from, to });
+  }
+  const text = src.slice(entries[0].from, entries[entries.length - 1].to);
+  if (/(^|[\s:,[{-])[&*][\w-]+/m.test(text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|#.*$/gm, '""'))) {
+    fail(`${show(path)} holds anchors or aliases (& or *): moving entries around could change what they point to`);
+  }
+  return entries;
+}
+
+/** `doc` with the mapping at `path` replaced by `change(mapping)`. */
+function withMapping(node: any, path: SourcePath, i: number, change: (m: Record<string, any>) => Record<string, any>): any {
+  if (i === path.length) return change(node);
+  const copy: any = Array.isArray(node) ? [...node] : { ...node };
+  copy[path[i]] = withMapping(node[path[i]], path, i + 1, change);
+  return copy;
+}
+
+/** `finish`, plus: the mapping at `path` reads back with its keys in the expected order. */
+function finishOrdered(w: Walked, edits: TextEdit[], path: SourcePath, expected: any, options: EditOptions): TextEdit[] {
+  finish(w, edits, path, expected, options);
+  if (options.verify === false) return edits;
+  const at = (d: any) => path.reduce((n, k) => n?.[k], d);
+  const got = Object.keys(at(parseYaml(applyEdits(w.src, edits))) ?? {});
+  const want = Object.keys(at(expected) ?? {});
+  if (got.join('\u0000') !== want.join('\u0000')) fail(`rearranging ${show(path)} would not give the order ${want.join(', ')}; nothing was written`);
+  return edits;
+}
+
 // ---------------------------------------------------------------------------
 
 interface Walked {

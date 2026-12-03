@@ -18,8 +18,8 @@ import { alignPerformance, songAlignInput, barAt, AlignInput } from './src/align
 import { notateMeasures, separateVoices } from './src/notate';
 import { SourceRange, YamlError, parseYaml, parseYamlWithSource } from './src/yaml';
 import { CompileError, errorDiagnostic } from './src/diagnostics';
-import { EditError, TextEdit, applyEdits, getValueRange, pathAt, removeKey, setValue } from './src/edit';
-import { sectionSpans } from './src/sectionMap';
+import { EditError, TextEdit, applyEdits, duplicateKey, getValueRange, pathAt, removeKey, reorderKeys, setValue } from './src/edit';
+import { deleteSection, duplicateSection, moveSection, sectionOrder, sectionSpans } from './src/sectionMap';
 import { tempoSegments, beatsToSeconds, secondsToBeats, TempoSegment } from './src/time';
 import { panicMessages } from './src/midiPanic';
 import { DEFAULT_CONTROLS, DEFAULT_GATE, KITS, PRESET_PROGRAMS, controlValue, presetProgram } from './src/vocabulary';
@@ -3282,6 +3282,113 @@ check('the lists an editor suggests from are ones the compiler takes', () => {
   for (const kit of KITS) assert.strictEqual(compileDoc({ kit, play: 'bd' } as SongDoc).tracks[0].kit, kit);
   for (const mode of ARP_MODES) expandArp({ chord: 'Dm7', mode });
   assert.deepStrictEqual(Object.keys(GENERATOR_PARAMS), ['spread', 'arp', 'walk']);
+});
+
+console.log('\nrearranging (reorderKeys / duplicateKey / the song form):');
+check('reorderKeys moves whole entries with their comments and keeps the blank lines in place', () => {
+  const src = [
+    'title: Form # the song',
+    'sections:',
+    '  # the opening',
+    '  intro:',
+    '    loop: false   # once',
+    '    sax: { play: ["c d e f"] }',
+    '',
+    '  verse:',
+    '    sax:',
+    '      play:',
+    '        - "g _ e _"',
+    '        # - "a b c d"',
+    '',
+    '  chorus: # hook',
+    '    sax: { play: ["e _ _ _"] }',
+    'tracks:',
+    '  sax: { preset: flute }',
+    '',
+  ].join('\n');
+  const out = applyEdits(src, reorderKeys(src, ['sections'], ['chorus', 'intro', 'verse']));
+  assert.strictEqual(out, [
+    'title: Form # the song',
+    'sections:',
+    '  chorus: # hook',
+    '    sax: { play: ["e _ _ _"] }',
+    '',
+    '  # the opening',
+    '  intro:',
+    '    loop: false   # once',
+    '    sax: { play: ["c d e f"] }',
+    '',
+    '  verse:',
+    '    sax:',
+    '      play:',
+    '        - "g _ e _"',
+    '        # - "a b c d"',
+    'tracks:',
+    '  sax: { preset: flute }',
+    '',
+  ].join('\n'));
+  assert.deepStrictEqual(Object.keys(parseYaml(out).sections), ['chorus', 'intro', 'verse']);
+  // The same order back gives the text back.
+  assert.strictEqual(applyEdits(out, reorderKeys(out, ['sections'], ['intro', 'verse', 'chorus'])), src);
+});
+check('reorderKeys works at the end of a file without a newline, and on the document itself', () => {
+  const src = 'a: 1\nb:\n  c: 2';
+  assert.strictEqual(applyEdits(src, reorderKeys(src, [], ['b', 'a'])), 'b:\n  c: 2\na: 1');
+  const crlf = 'x:\r\n  a: 1\r\n  b: 2\r\n';
+  assert.strictEqual(applyEdits(crlf, reorderKeys(crlf, ['x'], ['b', 'a'])), 'x:\r\n  b: 2\r\n  a: 1\r\n');
+});
+check('reorderKeys refuses a flow mapping, a wrong order, and anchors', () => {
+  assert.throws(() => reorderKeys('x: { a: 1, b: 2 }\n', ['x'], ['b', 'a']), EditError);
+  assert.throws(() => reorderKeys('x:\n  a: 1\n  b: 2\n', ['x'], ['b']), EditError);
+  assert.throws(() => reorderKeys('x:\n  a: 1\n  b: 2\n', ['x'], ['b', 'b']), EditError);
+  assert.throws(() => reorderKeys('x:\n  a: &v 1\n  b: *v\n', ['x'], ['b', 'a']), EditError);
+  // A quoted & or * is plain text.
+  const ok = 'x:\n  a: "&v"\n  b: \'*v\' # *v\n';
+  assert.strictEqual(applyEdits(ok, reorderKeys(ok, ['x'], ['b', 'a'])), 'x:\n  b: \'*v\' # *v\n  a: "&v"\n');
+});
+check('duplicateKey copies an entry right after itself under a new key, blank lines alike', () => {
+  const src = 'x:\n  # first\n  a:\n    p: 1 # one\n\n  b: 2\n';
+  assert.strictEqual(applyEdits(src, duplicateKey(src, ['x', 'a'], 'a-2')), 'x:\n  # first\n  a:\n    p: 1 # one\n\n  a-2:\n    p: 1 # one\n\n  b: 2\n');
+  assert.strictEqual(applyEdits(src, duplicateKey(src, ['x', 'b'], 'c')), 'x:\n  # first\n  a:\n    p: 1 # one\n\n  b: 2\n\n  c: 2\n');
+  const open = 'a: 1\nb: 2';
+  assert.strictEqual(applyEdits(open, duplicateKey(open, ['b'], 'c')), 'a: 1\nb: 2\nc: 2');
+  assert.throws(() => duplicateKey(src, ['x', 'a'], 'b'), EditError);
+  assert.throws(() => duplicateKey(src, ['x', 'z'], 'q'), EditError);
+});
+check('moveSection, duplicateSection and deleteSection rewrite the form and say what changed', () => {
+  const src = [
+    'tracks:',
+    '  sax: { preset: flute }',
+    'sections:',
+    '  intro:',
+    '    loop: false',
+    '    sax: { play: ["c d e f"] }',
+    '  verse:',
+    '    loop: 2',
+    '    sax: { play: ["g a b c"] }',
+    '  chorus:',
+    '    sax: { play: ["e _ _ _"] }',
+    '',
+  ].join('\n');
+  const moved = moveSection(src, 'verse', 0);
+  assert.strictEqual(moved.message, 'moved verse to the start');
+  assert.deepStrictEqual(sectionOrder(parseYaml(applyEdits(src, moved.edits))), ['verse', 'intro', 'chorus']);
+  assert.strictEqual(moveSection(src, 'intro', 1).message, 'moved intro after verse');
+  assert.deepStrictEqual(moveSection(src, 'intro', 0).edits, []);
+  // A set-times section can't follow the forever tail.
+  assert.throws(() => moveSection(src, 'chorus', 0), /must come last/);
+  assert.throws(() => moveSection(src, 'nope', 0), EditError);
+  const dup = duplicateSection(src, 'chorus');
+  assert.strictEqual(dup.message, 'duplicated chorus as chorus-2');
+  const twice = applyEdits(src, dup.edits);
+  assert.deepStrictEqual(sectionOrder(parseYaml(twice)), ['intro', 'verse', 'chorus', 'chorus-2']);
+  assert.strictEqual(duplicateSection(twice, 'chorus-2').message, 'duplicated chorus-2 as chorus-3');
+  assert.strictEqual(compileDoc(parseYaml(twice) as SongDoc).tracks.length, 1);
+  const del = deleteSection(src, 'verse');
+  assert.strictEqual(del.message, 'deleted verse');
+  assert.deepStrictEqual(sectionOrder(parseYaml(applyEdits(src, del.edits))), ['intro', 'chorus']);
+  assert.throws(() => deleteSection('sections:\n  a:\n    x: { play: ["c"] }\n', 'a'), /only section/);
+  assert.throws(() => moveSection('tracks: {}\n', 'a', 0), /no sections/);
 });
 
 if (failed.length > 0) {

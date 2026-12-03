@@ -5,6 +5,9 @@
  */
 import { playMeasureEntries } from './song';
 import type { PlayInput } from './song';
+import { duplicateKey, EditError, removeKey, reorderKeys } from './edit';
+import type { TextEdit } from './edit';
+import { parseYaml } from './yaml';
 
 /** One part of a section pass: a track and the bar it enters on. */
 export interface SectionPart {
@@ -102,4 +105,68 @@ export function sectionSpans(doc: unknown): SectionSpan[] {
     if (spans[first]) spans[first].loopStart = true;
   }
   return spans;
+}
+
+// ── rearranging the form ─────────────────────────────────────────────────
+
+/** A change to the song form: the edits to make, and a line that says what they do. */
+export interface FormChange {
+  edits: TextEdit[];
+  message: string;
+}
+
+/** The section names of a score, in the order they are written (and play). */
+export function sectionOrder(doc: unknown): string[] {
+  return isMap(doc) && isMap(doc.sections) ? Object.keys(doc.sections) : [];
+}
+
+const own = (map: object, key: string) => Object.prototype.hasOwnProperty.call(map, key);
+
+const loopsForever = (section: unknown) => (isMap(section) ? section.loop ?? true : true) === true;
+
+function sectionsOf(text: string): Record<string, unknown> {
+  const doc = parseYaml(text);
+  if (!isMap(doc) || !isMap(doc.sections)) throw new EditError('this score has no sections');
+  return doc.sections;
+}
+
+/**
+ * Move section `name` so it comes `index`-th in the form (0 = first).
+ * Refused when that would put a section that plays a set number of times
+ * after the forever-looping tail, which the compiler refuses too.
+ */
+export function moveSection(text: string, name: string, index: number): FormChange {
+  const sections = sectionsOf(text);
+  const names = Object.keys(sections);
+  if (!names.includes(name)) throw new EditError(`there is no section "${name}"`);
+  const others = names.filter((n) => n !== name);
+  const at = Math.max(0, Math.min(others.length, Math.round(index)));
+  const order = [...others.slice(0, at), name, ...others.slice(at)];
+  if (order.join('\u0000') === names.join('\u0000')) return { edits: [], message: `${name} stays where it was` };
+  const firstForever = order.findIndex((n) => loopsForever(sections[n]));
+  if (firstForever >= 0 && order.slice(firstForever).some((n) => !loopsForever(sections[n]))) {
+    throw new EditError(`${name} can't go there: the sections that loop forever must come last`);
+  }
+  const edits = reorderKeys(text, ['sections'], order);
+  const message = at === 0 ? `moved ${name} to the start` : `moved ${name} after ${order[at - 1]}`;
+  return { edits, message };
+}
+
+/** Copy section `name` right after itself, as `name-2` (or the next free number). */
+export function duplicateSection(text: string, name: string): FormChange {
+  const sections = sectionsOf(text);
+  if (!own(sections, name)) throw new EditError(`there is no section "${name}"`);
+  const base = name.replace(/-\d+$/, '');
+  let n = 2;
+  while (own(sections, `${base}-${n}`)) n++;
+  const copy = `${base}-${n}`;
+  return { edits: duplicateKey(text, ['sections', name], copy), message: `duplicated ${name} as ${copy}` };
+}
+
+/** Remove section `name` from the form. The last section left can't go. */
+export function deleteSection(text: string, name: string): FormChange {
+  const sections = sectionsOf(text);
+  if (!own(sections, name)) throw new EditError(`there is no section "${name}"`);
+  if (Object.keys(sections).length === 1) throw new EditError(`${name} is the only section left`);
+  return { edits: removeKey(text, ['sections', name]), message: `deleted ${name}` };
 }
