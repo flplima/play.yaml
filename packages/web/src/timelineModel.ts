@@ -2,8 +2,9 @@
  * timelineModel.ts: what the Editor tab's timeline draws, worked out from a
  * compiled song and the parsed score. No DOM here: Timeline.tsx draws it.
  */
-import { compileDoc, removeKey, setValue } from '@play.yaml/core';
+import { compileDoc, removeKey, sectionSpans, setValue } from '@play.yaml/core';
 import type { CompiledSong, SectionSpan, SourcePath, TextEdit, YamlSource } from '@play.yaml/core';
+import { parseScore } from './parseScore';
 
 /** Where each bar starts, in quarter-note beats. Bars are drawn equally wide. */
 export interface BarMap {
@@ -129,6 +130,50 @@ export function soundingSpans(track: CompiledSong['tracks'][number], map: BarMap
     spans.push([from, b]);
   }
   return spans;
+}
+
+/**
+ * A track's notes as the timeline's region preview draws them: `[from, to,
+ * midi]` triples, `from` and `to` in bars (positions, as `barPosition`), in
+ * time order. `low` and `high` are the lowest and highest MIDI notes.
+ */
+export interface NotePreview {
+  notes: Float32Array;
+  count: number;
+  low: number;
+  high: number;
+}
+
+export function notePreview(track: CompiledSong['tracks'][number], map: BarMap): NotePreview {
+  const timeline = [...track.timeline].sort((a, b) => a.time - b.time);
+  const notes = new Float32Array(timeline.length * 3);
+  let low = 127;
+  let high = 0;
+  timeline.forEach((n, i) => {
+    notes[i * 3] = barPosition(map, n.time);
+    notes[i * 3 + 1] = barPosition(map, n.time + n.duration);
+    notes[i * 3 + 2] = n.midi;
+    low = Math.min(low, n.midi);
+    high = Math.max(high, n.midi);
+  });
+  return timeline.length ? { notes, count: timeline.length, low, high } : { notes, count: 0, low: 60, high: 60 };
+}
+
+/**
+ * The compiled tracks an audition of the track at `path` plays: its own and
+ * its nested ones', as its row's mute and solo reach them. Empty when the
+ * path is not a track of this score.
+ */
+export function auditionTracks(song: CompiledSong, text: string, path: SourcePath): string[] {
+  let doc: unknown;
+  try {
+    doc = parseScore(text).doc;
+  } catch {
+    return [];
+  }
+  const map = uniformBars(song.lengthBeats, song.measureBeats);
+  const key = path.join('\u0000');
+  return trackRows(song, doc, map, sectionSpans(doc)).find((r) => r.key === key)?.names ?? [];
 }
 
 const waitSpot = (node: Record<string, unknown>, path: SourcePath): WaitSpot => ({

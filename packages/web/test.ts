@@ -377,4 +377,26 @@ check('a live edit flashes the measure of every track that starts on its bar', (
   assert.deepStrictEqual(texts(8), []);
 });
 
+// ── timeline rows: note previews and auditions ─────────────────────────
+import { auditionTracks, notePreview, uniformBars as tlUniformBars } from './src/timelineModel';
+
+check('notePreview places notes on the bar grid with their pitch range', () => {
+  const song = compileDoc(parseYamlWithSource('measure: 4/4\nplay: ["c5 e5 g5 c6", "d5"]').doc as never);
+  const p = notePreview(song.tracks[0], tlUniformBars(song.lengthBeats, 4));
+  assert.strictEqual(p.count, 5);
+  assert.strictEqual(p.low, 72);
+  assert.strictEqual(p.high, 84);
+  assert.deepStrictEqual([p.notes[0], p.notes[2]], [0, 72]);
+  assert.ok(p.notes[1] > 0 && p.notes[1] <= 0.25);
+  assert.strictEqual(p.notes[12], 1); // the fifth note starts bar 2
+});
+
+check('auditionTracks finds a track and its nested ones by path', () => {
+  const text = 'tracks:\n  a:\n    play: "c d"\n  g:\n    tracks:\n      x:\n        play: "e"\n      y:\n        play: "f"\n';
+  const song = compileDoc(parseYamlWithSource(text).doc as never);
+  assert.deepStrictEqual(auditionTracks(song, text, ['tracks', 'a']), ['a']);
+  assert.deepStrictEqual(auditionTracks(song, text, ['tracks', 'g']).sort(), ['x', 'y']);
+  assert.deepStrictEqual(auditionTracks(song, text, ['tracks', 'nope']), []);
+});
+
 console.log(`${passed} checks passed.`);

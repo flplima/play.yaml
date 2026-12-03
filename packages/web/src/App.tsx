@@ -61,6 +61,7 @@ import { PageTurner } from './pageTurn';
 import FollowButton from './FollowButton';
 import VisualEditor from './VisualEditor';
 import { leadTrack } from './chords';
+import { auditionTracks } from './timelineModel';
 import { gruvboxEditorTheme } from './editorTheme';
 import { useMidi } from './useMidi';
 import { clearShareHash, decodeShareHash, encodeShareHash, isShareHash } from './share';
@@ -601,11 +602,44 @@ export default function App() {
     setLoopTo(Math.max(range.from, range.to));
     setLoopOn(true);
   };
-  /** Play one track alone between two beats, then stop. Filled in by the audition feature. */
+  /** Play one track alone between two beats, then stop. */
   const audition = (track: TrackPath, fromBeat: number, toBeat: number) => {
-    void track;
-    void fromBeat;
-    void toBeat;
+    if (!song || starting.current || !(toBeat > fromBeat)) return;
+    const only = auditionTracks(song, text, track);
+    if (!only.length) return;
+    // What runs now stops; the timeline's mute and solo stay as they are for the next Play.
+    stop();
+    starting.current = true;
+    const outputById = new Map(midi.outputs.map((o) => [o.id, o]));
+    void playSong(song, outputMode === 'midi' ? routes : {}, outputById, {
+      startBeat: fromBeat,
+      endBeat: toBeat,
+      only: new Set(only),
+      speed,
+      volume: masterVolume / 100,
+      onOrchestraFallback: (names) => setStatus(`Orchestra samples not found — ${names.join(', ')} on synth presets.`),
+    }).then(
+      (handle) => {
+        starting.current = false;
+        playback.current = handle;
+        liveSong.current = song;
+        setPlaying(true);
+        setPaused(false);
+        const tick = () => {
+          if (playback.current !== handle) return;
+          setCurrentBeat(handle.getPositionBeats());
+          highlightRaf.current = requestAnimationFrame(tick);
+        };
+        highlightRaf.current = requestAnimationFrame(tick);
+        void handle.done.then(() => {
+          if (playback.current === handle) releasePlayback();
+        });
+      },
+      (err) => {
+        starting.current = false;
+        setStatus(`Could not audition: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    );
   };
 
   // ── the command palette (Ctrl/Cmd+K) ──────────────────────────────────
