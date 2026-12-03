@@ -128,6 +128,7 @@ export default function VisualEditor(props: VisualEditorProps) {
           {panel === 'mixer' && (
             <Mixer
               text={props.text}
+              song={props.song}
               selected={selected}
               onSelect={setSelected}
               onEdit={props.onEdit}
