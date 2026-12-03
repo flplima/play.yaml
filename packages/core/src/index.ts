@@ -6,6 +6,7 @@ export * from './generate';
 export * from './song';
 export * from './yaml';
 export * from './edit';
+export * from './sectionMap';
 export * from './exporter';
 export * from './fidelity';
 export * from './align';

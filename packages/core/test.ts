@@ -19,6 +19,7 @@ import { notateMeasures, separateVoices } from './src/notate';
 import { SourceRange, YamlError, parseYaml, parseYamlWithSource } from './src/yaml';
 import { CompileError, errorDiagnostic } from './src/diagnostics';
 import { EditError, TextEdit, applyEdits, getValueRange, pathAt, removeKey, setValue } from './src/edit';
+import { sectionSpans } from './src/sectionMap';
 import { tempoSegments, beatsToSeconds, secondsToBeats, TempoSegment } from './src/time';
 import { panicMessages } from './src/midiPanic';
 import { DEFAULT_CONTROLS, DEFAULT_GATE, PRESET_PROGRAMS, controlValue, presetProgram } from './src/vocabulary';
@@ -3210,6 +3211,71 @@ check('fidelity says the tempo is unknown when a 120-default file barely matches
   assert.strictEqual(own.origBpmSource, 'header');
   assert.ok(Math.abs(own.origBpm - 92) < 0.01, `origBpm ${own.origBpm}`); // MIDI stores whole microseconds per beat
   assert.ok(own.tempo !== null && own.tempo > 0, `tempo ${own.tempo}`);
+});
+
+console.log('\nsection spans:');
+
+check('sectionSpans places passes, waits and the forever loop as the compiler does', () => {
+  const doc: SongDoc = {
+    measure: '4/4',
+    sections: {
+      intro: { loop: false, piano: { play: ['c ~ ~ ~', 'd ~ ~ ~'] } },
+      verse: { loop: 2, wait: 1, piano: { play: ['e ~ ~ ~'] }, bass: { wait: 1, play: ['c2 ~ ~ ~', 'g2 ~ ~ ~'] } },
+      chorus: { bass: { wait: 2, play: ['f2 ~ ~ ~'] }, piano: { play: ['f ~ ~ ~', 'g ~ ~ ~'] } },
+    } as SongDoc['sections'],
+  };
+  const spans = sectionSpans(doc);
+  const brief = spans.map((s) => [s.name, s.startBar, s.bars, s.pass, s.forever, s.loopStart]);
+  assert.deepStrictEqual(brief, [
+    ['intro', 0, 2, 0, false, false],
+    // First pass: the section waits 1 bar, bass 1 more, then plays 2.
+    ['verse', 2, 4, 0, false, false],
+    // Later passes play no waits.
+    ['verse', 6, 2, 1, false, false],
+    // The tail has a wait: a waited pass first, then the clean pass that loops.
+    ['chorus', 8, 3, 0, false, false],
+    ['chorus', 11, 2, 1, true, true],
+  ]);
+  assert.deepStrictEqual(spans[1].parts, [
+    { track: 'piano', startBar: 3, wait: 0 },
+    { track: 'bass', startBar: 4, wait: 1 },
+  ]);
+  const song = compileDoc(doc);
+  assert.strictEqual(song.loopStartBeats, 11 * 4);
+  const last = spans[spans.length - 1];
+  assert.strictEqual(song.lengthBeats, (last.startBar + last.bars) * 4);
+  // Every part enters where its first note sounds.
+  const firstNote = (name: string) => Math.min(...song.tracks.find((t) => t.name === name)!.timeline.map((n) => n.time));
+  assert.strictEqual(firstNote('bass'), spans[1].parts[1].startBar * 4);
+  assert.strictEqual(firstNote('piano'), 0);
+});
+
+check('sectionSpans is empty without sections and lenient with a broken score', () => {
+  assert.deepStrictEqual(sectionSpans({ play: ['c d e f'] }), []);
+  assert.deepStrictEqual(sectionSpans(null), []);
+  assert.deepStrictEqual(sectionSpans({ sections: 'nope' }), []);
+  const spans = sectionSpans({ sections: { a: { loop: 0, x: { play: ['c'] } }, b: { loop: false, x: 7, y: { play: 'c\nd' } } } });
+  assert.deepStrictEqual(spans.map((s) => [s.name, s.startBar, s.bars]), [['b', 0, 2]]);
+});
+
+check('sectionSpans agrees with every bundled score that has sections', () => {
+  const root = path.resolve(path.dirname(__filename), '../..');
+  const files = [
+    ...fs.readdirSync(path.join(root, 'examples')).map((f) => path.join(root, 'examples', f)),
+    ...fs.readdirSync(path.join(root, 'songs')).map((d) => path.join(root, 'songs', d, `${d}.play.yaml`)),
+  ].filter((f) => f.endsWith('.play.yaml') && fs.existsSync(f));
+  let seen = 0;
+  for (const file of files) {
+    const doc = parseYaml(fs.readFileSync(file, 'utf8')) as SongDoc;
+    if (!doc.sections) continue;
+    seen++;
+    const spans = sectionSpans(doc);
+    const song = compileDoc(doc);
+    const loop = spans.find((s) => s.loopStart);
+    assert.strictEqual(song.loopStartBeats, loop ? loop.startBar * song.measureBeats : undefined, file);
+    for (let i = 1; i < spans.length; i++) assert.strictEqual(spans[i].startBar, spans[i - 1].startBar + spans[i - 1].bars, file);
+  }
+  assert.ok(seen >= 5, `only ${seen} scores with sections`);
 });
 
 if (failed.length > 0) {
