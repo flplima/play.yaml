@@ -16,6 +16,7 @@ import type { Config } from './src/config';
 import { fakeGcp, metadataToken, realGcp } from './src/gcp';
 import { handleAlert, readAlert } from './src/guard';
 import { RateLimiter, clientIp } from './src/limits';
+import { ANTHROPIC_AUDIENCE, googleIdentityToken, makeClient, readFederation } from './src/anthropic';
 
 let passed = 0;
 const failed: string[] = [];
@@ -121,6 +122,56 @@ const goodFix = { edits: [{ fromLine: 7, toLine: 7, text: '' }], note: 'Removed 
 
 async function main() {
   console.log('budget');
+  await check('federation ids: unset means none, a malformed value throws', () => {
+    assert.strictEqual(readFederation(undefined), undefined);
+    assert.strictEqual(readFederation('  '), undefined);
+    assert.deepStrictEqual(readFederation('{"ruleId":"fdrl_1","organizationId":"org","serviceAccountId":""}'), {
+      ruleId: 'fdrl_1', organizationId: 'org', serviceAccountId: undefined, workspaceId: undefined,
+    });
+    assert.throws(() => readFederation('{"ruleId":"x","organizationId":"org"}'), /fdrl_/);
+    assert.throws(() => readFederation('{"ruleId":"fdrl_1"}'), /organizationId/);
+  });
+
+  await check('the identity token comes from the metadata server, for api.anthropic.com, with the email claim', async () => {
+    let asked = '';
+    let flavor = '';
+    const fake = (async (url: string, init?: RequestInit) => {
+      asked = url;
+      flavor = new Headers(init?.headers).get('Metadata-Flavor') ?? '';
+      return new Response('header.payload.sig\n');
+    }) as typeof fetch;
+    assert.strictEqual(await googleIdentityToken(fake)(), 'header.payload.sig');
+    assert.ok(asked.includes(`audience=${encodeURIComponent(ANTHROPIC_AUDIENCE)}`) && asked.includes('format=full'), asked);
+    assert.strictEqual(flavor, 'Google');
+  });
+
+  await check('with federation ids the client exchanges the Google token, without an API key', async () => {
+    const calls: { url: string; body: string; auth: string }[] = [];
+    const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const body = typeof init?.body === 'string' ? init.body : '';
+      calls.push({ url, body, auth: new Headers(init?.headers).get('authorization') ?? '' });
+      if (url.startsWith('http://metadata.google.internal/')) return new Response('google.jwt.token');
+      if (url.endsWith('/v1/oauth/token')) {
+        return Response.json({ access_token: 'claude-access', token_type: 'Bearer', expires_in: 600, scope: 'workspace:inference' });
+      }
+      return Response.json({ id: 'msg', type: 'message', role: 'assistant', model: 'claude-haiku-5-5', content: [{ type: 'text', text: '{}' }],
+        stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } });
+    }) as typeof fetch;
+    const env = { ANTHROPIC_FEDERATION: '{"ruleId":"fdrl_1","organizationId":"org-1","serviceAccountId":"svac_1"}' };
+    const client = makeClient(env as NodeJS.ProcessEnv, fake);
+    await client.messages.create({ model: 'claude-haiku-5-5', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] });
+    assert.ok(calls.every((c) => !c.url.startsWith('https://api.anthropic.com') || c.url.endsWith('/v1/oauth/token') || c.url.endsWith('/v1/messages')));
+    const exchange = calls.find((c) => c.url.endsWith('/v1/oauth/token'));
+    assert.ok(exchange, 'no token exchange');
+    const sent = JSON.parse(exchange!.body);
+    assert.strictEqual(sent.assertion, 'google.jwt.token');
+    assert.strictEqual(sent.federation_rule_id, 'fdrl_1');
+    assert.strictEqual(sent.organization_id, 'org-1');
+    const message = calls.find((c) => c.url.endsWith('/v1/messages'));
+    assert.strictEqual(message?.auth, 'Bearer claude-access');
+  });
+
   await check('cost from a usage object counts cache writes at 1.25x and reads at 0.1x input', () => {
     assert.strictEqual(HAIKU_RATES.cacheWrite, 0.125);
     // 1000 in × 0.1 + 200 out × 0.5 + 12000 cache write × 0.125 = 100 + 100 + 1500

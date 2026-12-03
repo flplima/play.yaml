@@ -3,7 +3,7 @@
  * proxy, or the budget guard when ROLE=guard.
  */
 import http from 'node:http';
-import Anthropic from '@anthropic-ai/sdk';
+import { makeClient } from './anthropic';
 import { createApp } from './app';
 import type { AppRequest } from './app';
 import { makeAsk } from './claude';
@@ -53,8 +53,8 @@ function main(): void {
       res.writeHead(result.status).end();
     };
   } else {
-    // The SDK reads ANTHROPIC_API_KEY (and ANTHROPIC_BASE_URL, for a local stub).
-    const client = new Anthropic({ maxRetries: 1, timeout: 25_000 });
+    // Workload identity federation on Cloud Run; ANTHROPIC_API_KEY for a local stub.
+    const client = makeClient();
     const app = createApp({ config, gcp, ask: makeAsk(client, loadReference()) });
     handler = async (req, res) => {
       const request: AppRequest = {
