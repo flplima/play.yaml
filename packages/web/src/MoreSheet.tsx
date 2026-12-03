@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
-import { FolderOpen, Link2, Save } from 'lucide-react';
+import { FolderOpen, Link2, Save, SquareTerminal } from 'lucide-react';
 import { Sheet, SheetContent } from '@/components/ui/sheet';
+import { openCommandPalette } from './CommandPalette';
 
 interface Props {
   open: boolean;
@@ -60,6 +61,10 @@ export default function MoreSheet(p: Props) {
       >
         <div className="flex flex-col gap-3.5 px-4 pt-1 pb-6">
           <div className="flex flex-col overflow-hidden rounded-xl bg-card">
+            <button type="button" className={`${row} border-b border-secondary`} onClick={run(openCommandPalette)}>
+              <SquareTerminal />
+              <Label title="Commands" hint="search every action and score" />
+            </button>
             <button type="button" className={row} onClick={run(p.onOpenFile)}>
               <FolderOpen />
               <Label title="Open a .play.yaml file" hint={p.openHint} />

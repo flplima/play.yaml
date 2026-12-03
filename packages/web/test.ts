@@ -17,6 +17,7 @@ import { KEY_DOCS } from './src/codeDocs';
 import { barRangesAt } from './src/swapFlash';
 import { barAtCursor } from './src/noteSpans';
 import { controlNames, curveOf, tempoCurve, trackLanes } from './src/lanesModel';
+import { searchCommands } from './src/commandSearch';
 
 let passed = 0;
 function check(name: string, fn: () => void): void {
@@ -437,6 +438,24 @@ check('controlNames prefers the names the score declares, inherited down the pat
   const doc = { controls: { glow: 30 }, tracks: { a: { controls: { shine: { cc: 31 } } } } };
   const names = controlNames(doc, ['tracks', 'a']);
   assert.deepStrictEqual([names.get(30), names.get(31), names.get(64), names.get(11)], ['glow', 'shine', 'pedal', 'expression']);
+});
+
+check('the command palette ranks title matches first and recent ones among equals', () => {
+  const commands = [
+    { id: 'a', title: 'Open example: Für Elise', keywords: 'Beethoven piano' },
+    { id: 'b', title: 'Show Piano roll tab', keywords: 'view' },
+    { id: 'c', title: 'Download MIDI', keywords: 'export' },
+    { id: 'd', title: 'Download MP3', keywords: 'export audio' },
+  ];
+  const ids = (query: string, recent: string[] = []) => searchCommands(commands, query, recent).map((c) => c.id);
+  assert.deepStrictEqual(ids(''), ['a', 'b', 'c', 'd']);
+  assert.deepStrictEqual(ids('', ['d', 'gone', 'c']), ['d', 'c', 'a', 'b']);
+  assert.deepStrictEqual(ids('piano'), ['b', 'a']);
+  assert.deepStrictEqual(ids('fur elise'), ['a']);
+  assert.deepStrictEqual(ids('dl'), ['c', 'd']);
+  assert.deepStrictEqual(ids('prt'), ['b']);
+  assert.deepStrictEqual(ids('export', ['d']), ['d', 'c']);
+  assert.deepStrictEqual(ids('piano nothing'), []);
 });
 
 console.log(`${passed} checks passed.`);
