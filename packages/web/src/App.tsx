@@ -19,6 +19,7 @@ import {
   Play,
   Save,
   Square,
+  SquareTerminal,
 } from 'lucide-react';
 import { DEFAULT_CONTENT, DEFAULT_EXAMPLE, EXAMPLES, LISTED_EXAMPLES, loadExample } from './examples';
 import SongPicker, { SongSheet } from './SongPicker';
@@ -41,7 +42,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { playSong, PlaybackHandle } from './player';
 import PracticeControls, { PracticeMenu } from './PracticeControls';
-import { snapToBar, stepBar } from './transport';
+import { snapToBar, SPEEDS, stepBar } from './transport';
 import { useTransportKeys } from './useTransportKeys';
 import { loadRoutes, routeKey, saveRoutes, MidiRoute, RouteMap } from './routes';
 import { encodeMp3, renderSong } from './render';
@@ -49,7 +50,7 @@ import { renderScore, scoreXml } from './score';
 import { barAtCursor, buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
 import { trackColor } from './palette';
 import { barRangesAt, flash, swapFlashExtension, SwapLanding } from './swapFlash';
-import CommandPalette, { type Command } from './CommandPalette';
+import CommandPalette, { openCommandPalette, paletteKeys, redoKeys, type Command } from './CommandPalette';
 import type { TrackPath } from './VisualEditor';
 import { codeAssist, liveKeys, LiveKeys } from './codeExtensions';
 import { revealRange, showDiagnostics } from './diagnostics';
@@ -643,7 +644,105 @@ export default function App() {
   };
 
   // ── the command palette (Ctrl/Cmd+K) ──────────────────────────────────
-  const commands: Command[] = [];
+  // Rebuilt every render, so each one sees the studio as it is now. Most of
+  // these functions are declared further down: always call them from an arrow.
+  const toEditor = (act: (view: EditorView) => void) => () => {
+    const view = editorView.current;
+    if (view) act(view);
+  };
+  const showTab = (tab: MainTab) => () => {
+    // As a click on the tab would: the keys don't stay with a view that is now hidden.
+    (document.activeElement as HTMLElement | null)?.blur();
+    setMainTab(tab);
+  };
+  const commands: Command[] = [
+    playing
+      ? { id: 'stop', title: 'Stop', keys: 'Mod+.', keywords: 'transport end halt', run: () => stop() }
+      : { id: 'play', title: 'Play', keys: 'Space', keywords: 'transport start listen', run: () => void play() },
+    ...(playing
+      ? [{ id: 'pause', title: paused ? 'Resume' : 'Pause', keys: 'Space', keywords: 'transport pause resume', run: () => togglePlay() }]
+      : []),
+    {
+      id: 'play-cursor',
+      title: playing ? 'Apply the edit now' : 'Play from the cursor',
+      keys: 'Mod+Enter',
+      keywords: 'transport live run bar',
+      run: toEditor((view) => keys.current.run(view.state.selection.main.head)),
+    },
+    { id: 'restart', title: 'Restart from the top', keys: 'Shift+Space', keywords: 'transport beginning rewind', run: () => restart() },
+    { id: 'bar-back', title: 'Step back a bar', keys: '←', keywords: 'transport previous measure seek', run: () => stepBars(-1) },
+    { id: 'bar-forward', title: 'Step forward a bar', keys: '→', keywords: 'transport next measure seek', run: () => stepBars(1) },
+
+    ...([['code', 'Code'], ['editor', 'Editor'], ['roll', 'Piano roll'], ['score', 'Score'], ['harmony', 'Harmony']] as const).map(
+      ([id, label]) => ({
+        id: `tab-${id}`,
+        title: `Show ${label} tab`,
+        keywords: id === 'score' ? 'view go sheet music notation' : id === 'harmony' ? 'view go chords' : 'view go',
+        run: showTab(id),
+      }),
+    ),
+    {
+      id: 'focus-editor',
+      title: 'Focus the code editor',
+      keywords: 'type write yaml cursor',
+      run: () => {
+        setMainTab('code');
+        // The tab is hidden until React has shown it.
+        window.setTimeout(() => editorView.current?.focus(), 60);
+      },
+    },
+    phone
+      ? { id: 'sound', title: 'Sound settings', keywords: 'volume output midi routing', run: () => setSheet('sound') }
+      : { id: 'side-panel', title: showPanel ? 'Hide the side panel' : 'Show the side panel', keywords: 'toggle sidebar volume output midi routing', run: () => setShowPanel((v) => !v) },
+
+    { id: 'undo', title: 'Undo', keys: 'Mod+Z', keywords: 'edit revert', run: toEditor(undo) },
+    { id: 'redo', title: 'Redo', keys: redoKeys, keywords: 'edit again', run: toEditor(redo) },
+
+    { id: 'loop', title: loop ? 'Turn loop off' : 'Turn loop on', keywords: 'toggle repeat song', run: () => setLoop(!loop) },
+    {
+      id: 'loop-bars',
+      title: loopOn ? 'Stop looping bars' : `Loop bars ${rangeFrom} to ${rangeTo}`,
+      keywords: 'toggle practice repeat range',
+      run: () => setLoopOn(!loopOn),
+    },
+    {
+      id: 'metronome',
+      title: metronome ? 'Turn metronome off' : 'Turn metronome on',
+      keywords: 'toggle click practice',
+      run: () => handleMetronomeChange(!metronome),
+    },
+    ...SPEEDS.map((s) => ({
+      id: `speed-${s}`,
+      title: `Practice speed ${s}×`,
+      keywords: `tempo ${s < 1 ? 'slow slower half' : s > 1 ? 'fast faster' : 'normal'}`,
+      run: () => setSpeed(s),
+    })),
+
+    ...(song
+      ? [
+          { id: 'download-midi', title: 'Download MIDI', keywords: 'export save .mid', run: () => downloadMid() },
+          { id: 'download-mp3', title: 'Download MP3', keywords: 'export save audio render', run: () => void downloadMp3() },
+          { id: 'download-pdf', title: 'Download PDF', keywords: 'export save sheet music print score', run: () => void downloadPdf() },
+        ]
+      : []),
+    ...(text
+      ? [
+          { id: 'download-yaml', title: 'Download play.yaml', keywords: 'export save text score', run: () => downloadYaml() },
+          { id: 'share', title: 'Share a link', keywords: 'copy url send', run: () => void shareLink() },
+        ]
+      : []),
+    { id: 'open-file', title: 'Open a file…', keywords: 'load disk play.yaml', run: () => void openFile() },
+    ...(source.kind === 'file'
+      ? [{ id: 'save-file', title: `Save ${source.name}`, keys: 'Mod+S', keywords: 'file write', run: () => void saveFile() }]
+      : []),
+
+    ...LISTED_EXAMPLES.map((e) => ({
+      id: `example-${e.name}`,
+      title: `Open example: ${e.title ?? e.name}`,
+      keywords: `song score load ${e.composer ?? ''} ${e.category ?? ''} ${e.name}`,
+      run: () => void selectExample(e.name),
+    })),
+  ];
 
   // Live-coding keys, while the editor has focus.
   keys.current = {
@@ -917,6 +1016,12 @@ export default function App() {
               <GithubMark />
               <span className="max-lg:hidden">GitHub</span>
             </a>
+          </Button>
+        </Hint>
+
+        <Hint label={`Command palette: every action and score (${paletteKeys})`}>
+          <Button size="icon" variant="ghost" aria-label="Command palette" onClick={openCommandPalette}>
+            <SquareTerminal />
           </Button>
         </Hint>
 
