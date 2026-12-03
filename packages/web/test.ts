@@ -14,6 +14,7 @@ import { DIRECTIVE_PROPS, ROOT_KEYS, TRACK_KEYS } from '@play.yaml/core';
 import { completeScore, hoverScore } from './src/codeAssist';
 import { cursorAt } from './src/codeContext';
 import { KEY_DOCS } from './src/codeDocs';
+import { barRangesAt } from './src/swapFlash';
 import { barAtCursor } from './src/noteSpans';
 
 let passed = 0;
@@ -366,6 +367,14 @@ check('barAtCursor finds the bar to play from', () => {
   assert.strictEqual(beat('~ ~'), 8);
   assert.strictEqual(beat('b:'), 16);
   assert.strictEqual(barAtCursor(score, score.length), 16);
+});
+
+check('a live edit flashes the measure of every track that starts on its bar', () => {
+  const score = 'tempo: 120\ntracks:\n  rh:\n    play:\n      - "c d e f"\n      - "g a b c5"\n  lh:\n    play:\n      - "c3 ~"\n      - "g3 ~"\n';
+  const texts = (beat: number) => barRangesAt(score, beat).map((r) => score.slice(r.from, r.to));
+  assert.deepStrictEqual(texts(4), ['g a b c5', 'g3 ~']);
+  assert.deepStrictEqual(texts(0), ['c d e f', 'c3 ~']);
+  assert.deepStrictEqual(texts(8), []);
 });
 
 console.log(`${passed} checks passed.`);

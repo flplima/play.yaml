@@ -4,6 +4,7 @@
  * Editor: the YAML stays the only truth, and every control here writes back
  * the one value it changed (core's edit.ts), through the Code tab's editor.
  */
+import type { SwapLanding } from './swapFlash';
 import { useEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react';
 import type { CompiledSong, SourcePath, TextEdit } from '@play.yaml/core';
 import type { PlaybackHandle } from './player';
@@ -29,6 +30,8 @@ export interface VisualEditorProps {
   setStatus: (message: string | null) => void;
   /** Undo (or redo) the last change in the Code tab's history, which holds this tab's edits too. */
   onUndo: (redo: boolean) => void;
+  /** Where the last live edit landed, to flash that bar. */
+  landing?: SwapLanding | null;
 }
 
 /**

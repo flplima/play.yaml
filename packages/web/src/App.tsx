@@ -48,6 +48,7 @@ import { encodeMp3, renderSong } from './render';
 import { renderScore, scoreXml } from './score';
 import { barAtCursor, buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
 import { trackColor } from './palette';
+import { barRangesAt, flash, swapFlashExtension, SwapLanding } from './swapFlash';
 import { codeAssist, liveKeys, LiveKeys } from './codeExtensions';
 import { revealRange, showDiagnostics } from './diagnostics';
 import { parseScore } from './parseScore';
@@ -69,7 +70,7 @@ import SoundSheet from './SoundSheet';
 import MoreSheet from './MoreSheet';
 
 /** Stable, so the editor is not reconfigured on every render (that would drop the lint state). `linter(null)` is the state `setDiagnostics` writes to. */
-const editorExtensions = [yaml(), codeAssist, playingNoteExtension, linter(null), lintGutter()];
+const editorExtensions = [yaml(), codeAssist, playingNoteExtension, swapFlashExtension, linter(null), lintGutter()];
 
 type Source =
   | { kind: 'example'; name: string }
@@ -297,10 +298,17 @@ export default function App() {
   // running transport at an upcoming bar boundary — no Stop→Play. Debounced
   // so a burst of keystrokes schedules one splice.
   const liveSong = useRef<CompiledSong | null>(null);
+  const [landing, setLanding] = useState<SwapLanding | null>(null);
   const hotSwap = (handle: PlaybackHandle, next: CompiledSong) => {
     liveSong.current = next;
     void handle.update(next).then((bar) => {
-      if (bar != null && playback.current === handle) setStatus(`↻ live update from bar ${bar}`);
+      if (bar == null || playback.current !== handle) return;
+      setStatus(`↻ live update from bar ${bar}`);
+      // The bar it landed on flashes, here and on the timeline.
+      const beat = (bar - 1) * next.measureBeats;
+      setLanding({ beat, at: performance.now() });
+      const view = editorView.current;
+      if (view) flash(view, barRangesAt(view.state.doc.toString(), beat));
     });
   };
   useEffect(() => {
@@ -899,6 +907,7 @@ export default function App() {
           )}
           <TabsContent value="editor" forceMount className="min-h-0 data-[state=inactive]:hidden">
             <VisualEditor
+              landing={landing}
               text={text}
               song={song}
               currentBeat={currentBeat}

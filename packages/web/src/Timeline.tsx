@@ -7,6 +7,7 @@
  * Bars are drawn equally wide whatever their meter, so every bar line falls on
  * a repeating background and only labels and spans are DOM nodes.
  */
+import { FLASH_MS } from './swapFlash';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { Maximize2, Repeat, ZoomIn, ZoomOut } from 'lucide-react';
@@ -309,6 +310,13 @@ export default function Timeline(props: TimelineProps) {
             <div
               className="pointer-events-none absolute bottom-0 z-10 border-l border-dashed"
               style={{ left: namesW + loopX, top: headerH, borderColor: withAlpha(GRUVBOX.aqua, 0.5) }}
+            />
+          )}
+          {props.landing && performance.now() - props.landing.at < FLASH_MS && (
+            <div
+              key={props.landing.at}
+              className="swap-flash pointer-events-none absolute bottom-0 z-[13]"
+              style={{ left: namesW + Math.floor(barPosition(map, props.landing.beat)) * px, top: headerH, width: Math.max(2, px) }}
             />
           )}
           <div
