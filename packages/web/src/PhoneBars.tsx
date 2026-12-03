@@ -188,8 +188,8 @@ export function PlayerBar({ song, playing, currentBeat, onPlay, onStop, paused, 
 }
 
 const TABS: [MainTab, string, ComponentType<{ className?: string }>][] = [
-  ['editor', 'Editor', GanttChart],
   ['code', 'Code', Code],
+  ['editor', 'Editor', GanttChart],
   ['roll', 'Roll', KeyboardMusic],
   ['score', 'Score', Music],
   ['harmony', 'Harmony', HarmonyIcon],
