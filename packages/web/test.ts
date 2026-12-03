@@ -6,7 +6,7 @@ import assert from 'assert';
 import { applyEdits, compileDoc, parseYamlWithSource, setValue } from '@play.yaml/core';
 import { dragValue, findTargets, mapCursor, numberSpec, stepSize, stepValue } from './src/scrubValue';
 import { barsToBeats, snapToBar, stepBar } from './src/transport';
-import { effectiveProps, isNewScore, listTracks, ownValue } from './src/inspect';
+import { controlOf, effectiveProps, isNewScore, listTracks, ownValue } from './src/inspect';
 import type { EffectiveProp } from './src/inspect';
 import { CompletionContext } from '@codemirror/autocomplete';
 import { EditorState } from '@codemirror/state';
@@ -456,6 +456,17 @@ check('the command palette ranks title matches first and recent ones among equal
   assert.deepStrictEqual(ids('prt'), ['b']);
   assert.deepStrictEqual(ids('export', ['d']), ['d', 'c']);
   assert.deepStrictEqual(ids('piano nothing'), []);
+});
+
+check('knobs and faders know what they can turn', () => {
+  const doc = { velocity: 70, tracks: { a: { set: 'velocity 50' }, b: { velocity: 90, humanize: { time: 0.01 } } } };
+  const of = (name: string, key: string) =>
+    controlOf(effectiveProps(doc, ['tracks', name])!.props.find((p) => p.key === key)!);
+  assert.deepStrictEqual(of('b', 'velocity'), { value: 90, own: true, locked: undefined });
+  assert.deepStrictEqual(of('b', 'rubato'), { value: 0, own: false, locked: undefined });
+  assert.ok(of('a', 'velocity').locked, "its own set: line wins over a written key");
+  assert.ok(of('b', 'humanize').locked, 'a mapping is not one number');
+  assert.strictEqual(of('a', 'humanize').value, undefined);
 });
 
 console.log(`${passed} checks passed.`);
