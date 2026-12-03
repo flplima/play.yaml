@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { openStudio, openTab, setScore } from './helpers';
+import { getScore, openStudio, openTab, setScore } from './helpers';
 
 /** A tempo change, a ritardando, a crescendo and a bow glide, written for these tests. */
 const SCORE = `title: E2E lanes
@@ -30,6 +30,8 @@ tracks:
 `;
 
 const lane = (page: Page, name: string) => page.locator(`[data-lane="${name}"]`);
+const trackName = (page: Page, name: string) => page.locator(`[data-row="${name}"]`).getByTitle(`Inspect ${name}`);
+
 async function open(page: Page): Promise<void> {
   await openStudio(page);
   await setScore(page, SCORE);
@@ -42,4 +44,43 @@ test('the tempo lane prints the tempo at each change', async ({ page }) => {
   await expect(tempo).toContainText('tempo');
   for (const bpm of ['120', '90', '60']) await expect(tempo.getByText(bpm, { exact: true })).toBeVisible();
   await expect(tempo.locator('[data-curve]')).toHaveCount(1);
+});
+
+test('selecting a track shows what changes in it, and closing hides it', async ({ page }) => {
+  await open(page);
+  await expect(lane(page, 'velocity')).toHaveCount(0);
+
+  await trackName(page, 'melody').click();
+  await expect(lane(page, 'velocity')).toContainText('48–112');
+  await expect(lane(page, 'bow')).toBeVisible();
+  if (process.env.SHOTS) {
+    await lane(page, 'bow').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${process.env.SHOTS}/lanes-1.png` });
+  }
+
+  // The bass changes nothing, so it has no lanes of its own.
+  await trackName(page, 'bass').click();
+  await expect(lane(page, 'velocity')).toHaveCount(0);
+
+  await trackName(page, 'melody').click();
+  await page.getByRole('button', { name: 'Close the curves of melody' }).click();
+  await expect(lane(page, 'velocity')).toHaveCount(0);
+  await expect(lane(page, 'tempo')).toBeVisible();
+  expect(await getScore(page)).toBe(SCORE);
+});
+
+test.describe('on a phone', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test('the lanes fit and the close button is big enough to tap', async ({ page }) => {
+    await open(page);
+    await expect(lane(page, 'tempo')).toBeVisible();
+    await trackName(page, 'melody').click();
+    const close = page.getByRole('button', { name: 'Close the curves of melody' });
+    const box = (await close.boundingBox())!;
+    expect(box.width).toBeGreaterThanOrEqual(32);
+    expect(box.height).toBeGreaterThanOrEqual(32);
+    await close.click();
+    await expect(lane(page, 'velocity')).toHaveCount(0);
+  });
 });

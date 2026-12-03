@@ -29,7 +29,8 @@ import type { BarMap, NotePreview, TrackRow } from './timelineModel';
 
 export interface TimelineProps extends VisualEditorProps {
   selected: TrackPath | null;
-  onSelect: (track: TrackPath) => void;
+  /** Null deselects. */
+  onSelect: (track: TrackPath | null) => void;
   /** Mute and solo, by row key (the track's path joined by NUL), owned by VisualEditor so the mixer shares them. */
   muted: ReadonlySet<string>;
   soloed: ReadonlySet<string>;
@@ -239,6 +240,7 @@ export default function Timeline(props: TimelineProps) {
     [text, onEdit, setStatus],
   );
 
+  const closeLanes = useCallback(() => onSelect(null), [onSelect]);
   const selectedKey = selected ? keyOf(selected) : null;
   const every = labelEvery(px);
   const grid = useMemo(() => gridStyle(px, every), [px, every]);
@@ -352,7 +354,7 @@ export default function Timeline(props: TimelineProps) {
           />
 
           {/* Tempo and per-track curves (TimelineLanes.tsx). */}
-          <TimelineLanes song={song} text={text} map={map} px={px} namesW={namesW} lanesW={lanesW} selected={selected} phone={phone} />
+          <TimelineLanes song={song} text={text} map={map} px={px} namesW={namesW} lanesW={lanesW} selected={selected} phone={phone} onClose={closeLanes} />
 
           {/* The playhead, and where the loop starts, across every lane. */}
           {loopX != null && (

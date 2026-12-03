@@ -16,7 +16,7 @@ import { cursorAt } from './src/codeContext';
 import { KEY_DOCS } from './src/codeDocs';
 import { barRangesAt } from './src/swapFlash';
 import { barAtCursor } from './src/noteSpans';
-import { tempoCurve } from './src/lanesModel';
+import { controlNames, curveOf, tempoCurve, trackLanes } from './src/lanesModel';
 
 let passed = 0;
 function check(name: string, fn: () => void): void {
@@ -401,6 +401,9 @@ check('auditionTracks finds a track and its nested ones by path', () => {
 });
 
 // ── the timeline's lanes ─────────────────────────────────────────────────
+const laneSong = (play: string, extra = '') =>
+  compileDoc(parseYamlWithSource(`tempo: 120\nmeasure: 4/4\ntracks:\n  a:\n    preset: violin\n${extra}    play:\n${play}`).doc as never);
+
 check('tempoCurve draws a jump as a step and a ramp as a slope', () => {
   const { points, dots } = tempoCurve(120, [{ time: 4, bpm: 90, rampBeats: 0 }, { time: 8, bpm: 60, rampBeats: 4 }], 16);
   assert.deepStrictEqual(points.map((p) => [p.beat, p.value]), [[0, 120], [4, 120], [4, 90], [8, 90], [12, 60], [16, 60]]);
@@ -409,4 +412,31 @@ check('tempoCurve draws a jump as a step and a ramp as a slope', () => {
 check('tempoCurve of a steady song is one flat line', () => {
   assert.deepStrictEqual(tempoCurve(96, [], 8).points, [{ beat: 0, value: 96 }, { beat: 8, value: 96 }]);
 });
+check('curveOf holds a lone change and slopes a run of them', () => {
+  const at = (...v: [number, number][]) => v.map(([beat, value]) => ({ beat, value }));
+  assert.deepStrictEqual(curveOf(at([0, 40], [1, 40], [2, 100]), 4).points, at([0, 40], [1, 40], [1, 40], [2, 40], [2, 100], [4, 100]));
+  assert.deepStrictEqual(curveOf(at([0, 40], [1, 60], [2, 80]), 4).points, at([0, 40], [1, 60], [2, 80], [4, 80]));
+});
+check('a control glide is one slope from where it starts', () => {
+  const song = laneSong('      - set: volume 0\n      - "c ~ ~ ~"\n      - "c ~ ~ ~"\n      - set: fade in over 1\n      - "c ~ ~ ~"\n');
+  const volume = trackLanes(song.tracks[0], controlNames(null, []), 12).find((l) => l.label === 'volume')!;
+  assert.deepStrictEqual(volume.points.slice(0, 3).map((p) => [p.beat, p.value]), [[0, 0], [8, 0], [8.5, 16]]);
+});
+check('trackLanes lists only what changes', () => {
+  const steady = laneSong('      - "c d e f"\n');
+  assert.deepStrictEqual(trackLanes(steady.tracks[0], new Map(), 4), []);
+  const moving = laneSong(
+    '      - set: crescendo to fortissimo over 1\n      - "c d e f"\n      - "g ~ ~ ~"\n',
+    '    velocity: 40\n    controls: { bow_arm: 11, expression: 11 }\n',
+  );
+  const lanes = trackLanes(moving.tracks[0], controlNames(null, []), 8);
+  assert.deepStrictEqual(lanes.map((l) => l.key), ['velocity', 'cc11']);
+  assert.deepStrictEqual([lanes[0].low, lanes[0].high], [40, 112]);
+});
+check('controlNames prefers the names the score declares, inherited down the path', () => {
+  const doc = { controls: { glow: 30 }, tracks: { a: { controls: { shine: { cc: 31 } } } } };
+  const names = controlNames(doc, ['tracks', 'a']);
+  assert.deepStrictEqual([names.get(30), names.get(31), names.get(64), names.get(11)], ['glow', 'shine', 'pedal', 'expression']);
+});
+
 console.log(`${passed} checks passed.`);
