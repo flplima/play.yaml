@@ -615,6 +615,18 @@ The **Score** tab shows the score as sheet music on A4 pages. While the song pla
 
 In the Code tab, keys and words complete as you type (Ctrl+Space asks for them), hovering one says what it does, **Ctrl/⌘+Enter** plays from the bar the cursor is in (while playing, it applies your edit at once) and **Ctrl/⌘+.** stops.
 
+The **Editor** tab shows the whole song as a timeline, and every control in it writes the one value it changes back into the YAML (one undo history with the Code tab):
+
+- **Rows**: one per track, with its notes drawn inside its bars. Click a bar to pick it, double-click to hear that track's bar alone, drag a track sideways to change its `wait:`. **M** and **S** mute and solo, for listening only.
+- **Ruler**: click to seek, drag across bars to loop them (the Practice loop), × clears it.
+- **Sections**: drag a section to move it in the song form, or click it for Earlier, Later, Duplicate and Delete.
+- **Lanes**: the song's tempo, and for the selected track, how its velocity and MIDI controls change.
+- **Inspector**: four knobs (velocity, gate, humanize, rubato) and every prop of the selected track, with where each value comes from.
+- **Mixer**: a strip per track with a velocity fader, mute and solo.
+- **Notes**: a small piano roll for one bar of one track. Drag a note or press ↑/↓ (Shift: an octave), Delete makes a rest, click a rest to put a note there, **S** splits, **J** joins. Chords, degrees and drum hits are shown read-only.
+
+**Ctrl/⌘+K** opens a palette that searches every studio action and example score.
+
 Two studio behaviors worth knowing:
 
 - **Live editing (hot-swap)**: edit the score *while it plays* — any change that compiles splices into the running transport at an upcoming bar boundary, Sonic-Pi-style, with no Stop→Play. The status bar reports the bar the update landed on; held MIDI notes from the old take are released on the barline.

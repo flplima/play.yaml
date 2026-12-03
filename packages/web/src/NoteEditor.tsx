@@ -5,7 +5,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
-import { ChevronLeft, ChevronRight, Code2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Code2, Play } from 'lucide-react';
 import { applyEdits, compileDoc, midiToName, parseYamlWithSource } from '@play.yaml/core';
 import type { CompiledSong, TextEdit, TimelineEvent } from '@play.yaml/core';
 import { Button } from '@/components/ui/button';
@@ -34,6 +34,8 @@ export interface NoteEditorProps {
   onEdit: (edits: readonly TextEdit[]) => void;
   onReveal: (from: number, to: number) => void;
   setStatus: (message: string | null) => void;
+  /** Play one track alone between two beats (the bar's Play button). */
+  onAudition?: (track: TrackPath, fromBeat: number, toBeat: number) => void;
 }
 
 const samePath = (a: TrackPath | null, b: TrackPath | null) =>
@@ -297,6 +299,12 @@ export default function NoteEditor(props: NoteEditorProps) {
             onClick={() => props.onBar(barIndex + 1)}>
             <ChevronRight className="h-4 w-4" />
           </Button>
+          {bar && own && props.onAudition && (
+            <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Play this bar" title="Play this bar of this track alone"
+              onClick={() => props.onAudition!(own, bar.startBeat, bar.startBeat + barBeats)}>
+              <Play className="h-4 w-4" />
+            </Button>
+          )}
         </div>
         {bar && (
           <Button variant="ghost" size="sm" className="h-8 gap-1 px-2 font-mono text-xs" title="Show this bar in the Code tab"
