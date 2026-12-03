@@ -13,8 +13,10 @@ import {
   ARTICULATIONS, DEFAULT_GATE, DEFAULT_MEASURE, DEFAULT_OCTAVE, DEFAULT_PRESET, DEFAULT_SEED,
   DEFAULT_STRUM, DEFAULT_TEMPO, DEFAULT_VELOCITY, DRUM_CHANNEL, DYNAMICS, INHERITED,
   PRESET_PROGRAMS, SCALES, SYNTH_KIT, SYNTH_PRESETS, parseSet, presetProgram,
+  sectionSpans,
 } from '@play.yaml/core';
-import type { SetPatch, SourcePath } from '@play.yaml/core';
+import type { CompiledSong, SetPatch, SourcePath } from '@play.yaml/core';
+import { trackRows, uniformBars } from './timelineModel';
 
 export type TrackPath = SourcePath;
 export type InheritedKey = (typeof INHERITED)[number];
@@ -230,6 +232,48 @@ function fallbackOf(
     case 'humanize': return plain(undefined, 'off');
     default: return plain(undefined, 'none');
   }
+}
+
+/** "song", "hands", "default", "set", "song, by dynamic"; empty for the track's own key. */
+export function originText(p: EffectiveProp): string {
+  const where = p.origin === 'own' ? '' : p.origin === 'default' ? 'default' : p.origin.name;
+  if (!p.via) return where;
+  return where ? `${where}, by ${p.via}` : `by ${p.via}`;
+}
+
+/** What a knob or a fader can do with a numeric prop. */
+export interface Control {
+  /** The number the compiler uses; undefined when there is none (humanize off). */
+  value: number | undefined;
+  /** Written as the key on this track, so it can be reset to the inherited value. */
+  own: boolean;
+  /** Why turning it would not work: the track's `set:` line wins, or the value is not one number. */
+  locked: string | undefined;
+}
+
+export function controlOf(p: EffectiveProp): Control {
+  const value = typeof p.value === 'number' ? p.value : undefined;
+  const locked = p.origin === 'own' && p.via === 'set' ? "This track's set: line decides it"
+    : p.value != null && value === undefined ? `Written as ${formatValue(p.value)}: edit it in the Code tab`
+    : undefined;
+  return { value, own: p.origin === 'own' && !p.via, locked };
+}
+
+/** A track as the timeline has it: its colour and the compiled tracks mute and solo silence. */
+export interface TrackLook {
+  path: TrackPath;
+  name: string;
+  /** Index in `song.tracks`, for `trackColor`; null when it plays nothing itself. */
+  track: number | null;
+  names: string[];
+}
+
+/** The timeline's rows by their key (the path joined by NUL), in its order. */
+export function trackLooks(song: CompiledSong | null | undefined, doc: unknown): Map<string, TrackLook> {
+  // No compile yet, or a text that does not parse to a score right now.
+  if (!song || !isMapping(doc)) return new Map();
+  const rows = trackRows(song, doc, uniformBars(song.lengthBeats, song.measureBeats), sectionSpans(doc as never));
+  return new Map(rows.map((r) => [r.key, { path: r.path, name: r.name, track: r.track, names: r.names }]));
 }
 
 /** Props used now and then: the inspector folds them under "more". */

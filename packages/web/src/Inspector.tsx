@@ -2,23 +2,26 @@
  * Inspector.tsx: the selected track's props, each with the value the compiler
  * uses and where it comes from. Own values are bright and editable; inherited
  * and default ones are dimmed, and a pencil makes them the track's own. Every
- * change writes one value back into the YAML (core's edit.ts).
+ * change writes one value back into the YAML (core's edit.ts). The four
+ * knobs on top (Knob.tsx) write the same way.
  */
 import { useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ArrowUpToLine, ChevronDown, ChevronRight, Pencil, RotateCcw } from 'lucide-react';
 import { parseYamlWithSource, removeKey, setValue } from '@play.yaml/core';
-import type { ScalarValue, SourcePath, TextEdit } from '@play.yaml/core';
+import type { CompiledSong, ScalarValue, SourcePath, TextEdit } from '@play.yaml/core';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { parseScore } from './parseScore';
 import { numberSpec } from './scrubValue';
 import {
-  RARE_PROPS, TEXT_PROPS, effectiveProps, formatValue, isNewScore, knownValues, listTracks, ownValue,
-  sameValue, trackName,
+  RARE_PROPS, TEXT_PROPS, effectiveProps, formatValue, isNewScore, knownValues, listTracks, originText, ownValue,
+  sameValue, trackLooks, trackName,
 } from './inspect';
 import type { EffectiveProp, TrackPath } from './inspect';
 import { NumberField, TextField } from './InspectorFields';
+import { SmartKnobs } from './Knob';
+import { GRUVBOX, trackColor } from './palette';
 
 export interface InspectorProps {
   text: string;
@@ -28,6 +31,8 @@ export interface InspectorProps {
   setStatus: (message: string | null) => void;
   /** Pick a track: the list shown with nothing selected, and the path above the props. */
   onSelect?: (track: TrackPath) => void;
+  /** The last compile, for the track's colour. */
+  song?: CompiledSong | null;
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -58,13 +63,17 @@ function useBaseline(text: string): string {
   return base.current;
 }
 
-export default function Inspector({ text, selected, onEdit, onReveal, setStatus, onSelect }: InspectorProps) {
+export default function Inspector({ text, selected, onEdit, onReveal, setStatus, onSelect, song }: InspectorProps) {
   const parsed = tryParse(text, true);
   const baseline = useBaseline(text);
   const baseDoc = useMemo(() => tryParse(baseline, false)?.doc, [baseline]);
   const [moreOpen, setMoreOpen] = useState(false);
   /** A prop with no value being given one: its field shows, empty. */
   const [adding, setAdding] = useState<string | null>(null);
+  // The last compile there was: the colours stay while the score is mid-edit.
+  const compiled = useRef(song);
+  if (song) compiled.current = song;
+  const looks = useMemo(() => trackLooks(compiled.current, parsed?.doc), [compiled.current, parsed?.doc]);
 
   if (!parsed) {
     return <Hint>The score does not parse. Fix it in the Code tab to inspect its tracks.</Hint>;
@@ -134,6 +143,9 @@ export default function Inspector({ text, selected, onEdit, onReveal, setStatus,
     );
   };
 
+  const track = looks.get(path.join('\u0000'))?.track;
+  const color = track != null ? trackColor(track) : GRUVBOX.fg3;
+
   const main = inspection.props.filter((p) => !RARE_PROPS.has(p.key));
   const more = inspection.props.filter((p) => RARE_PROPS.has(p.key));
   const moreOwn = more.filter((p) => p.origin === 'own' && !p.via).length;
@@ -152,6 +164,14 @@ export default function Inspector({ text, selected, onEdit, onReveal, setStatus,
         <p key={p} className="mt-1 text-[11px] text-destructive">{p} (skipped here)</p>
       ))}
       <Children doc={doc} path={path} onSelect={onSelect} />
+      <SmartKnobs
+        key={path.join('\u0000')}
+        props={inspection.props}
+        path={path}
+        color={color}
+        onPut={put}
+        onInherit={inherit}
+      />
       <div className="mt-2 divide-y divide-border/60">{main.map(rowOf)}</div>
       <button
         type="button"
@@ -231,21 +251,6 @@ function Children({ doc, path, onSelect }: { doc: unknown; path: TrackPath; onSe
       ))}
     </div>
   );
-}
-
-const VIA: Record<NonNullable<EffectiveProp['via']>, string> = {
-  set: 'set',
-  dynamic: 'dynamic',
-  articulation: 'articulation',
-  preset: 'preset',
-  kit: 'kit',
-};
-
-/** "song", "hands", "default", "set", "song, by dynamic". */
-function originText(p: EffectiveProp): string {
-  const where = p.origin === 'own' ? '' : p.origin === 'default' ? 'default' : p.origin.name;
-  if (!p.via) return where;
-  return where ? `${where}, by ${VIA[p.via]}` : `by ${VIA[p.via]}`;
 }
 
 interface PropRowProps {

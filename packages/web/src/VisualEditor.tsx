@@ -117,6 +117,7 @@ export default function VisualEditor(props: VisualEditorProps) {
           {panel === 'inspector' && (
             <Inspector
               text={props.text}
+              song={props.song}
               selected={selected}
               onSelect={setSelected}
               onEdit={props.onEdit}
