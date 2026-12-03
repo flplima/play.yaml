@@ -109,7 +109,7 @@ jobs:
             --cpu 1 \
             --memory 512Mi \
             --timeout 60 \
-            --set-secrets ANTHROPIC_API_KEY=anthropic-api-key:latest \
+            --set-secrets ANTHROPIC_FEDERATION=anthropic-federation:latest \
             --set-env-vars "GCP_PROJECT=$PROJECT,REGION=$REGION,RECAPTCHA_KEY=$RECAPTCHA_KEY,ALLOWED_ORIGINS=https://flplima.github.io,DAILY_BUDGET_USD=0.33" \
             --quiet
 
