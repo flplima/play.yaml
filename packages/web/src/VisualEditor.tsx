@@ -150,6 +150,7 @@ export default function VisualEditor(props: VisualEditorProps) {
               onEdit={props.onEdit}
               onReveal={props.onReveal}
               setStatus={props.setStatus}
+              onAudition={props.onAudition}
             />
           )}
         </div>
