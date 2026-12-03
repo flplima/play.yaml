@@ -9,8 +9,8 @@
  */
 import { FLASH_MS } from './swapFlash';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
-import { Maximize2, Repeat, ZoomIn, ZoomOut } from 'lucide-react';
+import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
+import { Maximize2, Play, Repeat, ZoomIn, ZoomOut } from 'lucide-react';
 import { sectionSpans } from '@play.yaml/core';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -23,9 +23,9 @@ import TimelineLanes from './TimelineLanes';
 import Ruler from './TimelineRuler';
 import Sections from './SectionsLane';
 import {
-  barPosition, barStart, labelEvery, mayChangeMeter, silenced, trackRows, uniformBars, waitEdits, writtenBars,
+  barPosition, barStart, labelEvery, mayChangeMeter, notePreview, silenced, trackRows, uniformBars, waitEdits, writtenBars,
 } from './timelineModel';
-import type { BarMap, TrackRow } from './timelineModel';
+import type { BarMap, NotePreview, TrackRow } from './timelineModel';
 
 export interface TimelineProps extends VisualEditorProps {
   selected: TrackPath | null;
@@ -45,10 +45,20 @@ const clampPx = (px: number) => Math.min(MAX_PX, Math.max(MIN_PX, px));
 
 const keyOf = (path: TrackPath) => path.join('\u0000');
 
+/** Below this many px per bar the notes can't be read, and a row shows plain bars. */
+const NOTES_MIN_PX = 6;
+
 function toggled(set: ReadonlySet<string>, key: string): ReadonlySet<string> {
   const next = new Set(set);
   if (!next.delete(key)) next.add(key);
   return next;
+}
+
+/** The bar picked for the Notes panel; a touch pick also shows a play button on it. */
+interface Picked {
+  key: string;
+  bar: number;
+  touch: boolean;
 }
 
 /** A drag of a track: how far it has gone, in whole bars. */
@@ -107,6 +117,8 @@ export default function Timeline(props: TimelineProps) {
   }, [text]);
   const sections = useMemo(() => sectionSpans(doc), [doc]);
   const rows = useMemo(() => (song ? trackRows(song, doc, map, sections) : []), [song, doc, map, sections]);
+  // Each track's notes on the bar grid, for the region previews.
+  const previews = useMemo(() => (song ? song.tracks.map((t) => notePreview(t, map)) : []), [song, map]);
 
   // ── mute and solo, preview only ────────────────────────────────────────
   const { muted, soloed, setMuted, setSoloed } = props;
@@ -135,6 +147,7 @@ export default function Timeline(props: TimelineProps) {
   const title = song?.title;
   useEffect(() => {
     setZoom(null);
+    setPicked(null);
     scroller.current?.scrollTo({ left: 0 });
   }, [title]);
   /** After a zoom, keep this bar under this x of the lanes. */
@@ -188,6 +201,25 @@ export default function Timeline(props: TimelineProps) {
       onSeek(barStart(map, bar));
     },
     [bars, px, map, onSeek],
+  );
+
+  // ── picking a bar (for the Notes panel) and auditioning it ────────────
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const { onPickBar, onAudition } = props;
+  const pick = useCallback(
+    (row: TrackRow, bar: number, touch: boolean) => {
+      const at = Math.max(0, Math.min(bars - 1, bar));
+      setPicked({ key: row.key, bar: at, touch });
+      onPickBar(row.path, at);
+    },
+    [bars, onPickBar],
+  );
+  const audition = useCallback(
+    (row: TrackRow, bar: number) => {
+      const at = Math.max(0, Math.min(bars - 1, bar));
+      onAudition(row.path, barStart(map, at), barStart(map, at + 1));
+    },
+    [bars, map, onAudition],
   );
 
   // ── dragging a track writes its wait ───────────────────────────────────
@@ -311,6 +343,12 @@ export default function Timeline(props: TimelineProps) {
             onSeek={seekAt}
             onDrag={setDragging}
             onDrop={write}
+            previews={previews}
+            picked={picked}
+            onPick={pick}
+            onAudition={audition}
+            scroller={scroller}
+            viewW={viewW}
           />
 
           {/* Tempo and per-track curves (TimelineLanes.tsx). */}
@@ -361,6 +399,14 @@ interface RowsProps {
   onSeek: (clientX: number, lanesLeft: number) => void;
   onDrag: (drag: Drag | null) => void;
   onDrop: (row: TrackRow, bars: number) => void;
+  /** Notes per compiled track, by index in `song.tracks`. */
+  previews: NotePreview[];
+  picked: Picked | null;
+  onPick: (row: TrackRow, bar: number, touch: boolean) => void;
+  onAudition: (row: TrackRow, bar: number) => void;
+  scroller: RefObject<HTMLDivElement | null>;
+  /** The scroller's width, so the previews redraw when it changes. */
+  viewW: number;
 }
 
 /** Rows only change with the score, the zoom or a drag, never with the playhead. */
@@ -386,22 +432,40 @@ function Row(p: RowsProps & { row: TrackRow; drag: number }) {
   // A drag can't take the wait below 0.
   const min = row.wait ? -row.wait.value : 0;
   const shift = Math.max(min, p.drag);
+  const preview = row.track != null ? p.previews[row.track] : undefined;
+  const notesOn = !!preview?.count && px >= NOTES_MIN_PX;
+  const pickedBar = p.picked?.key === row.key ? p.picked.bar : null;
+  // Touch has no double-click: a play button on the picked bar stands in for it.
+  const playButton = pickedBar != null && (phone || p.picked!.touch);
+  const inset = phone ? 10 : 6;
+  const playSize = phone ? 32 : 28;
 
   const lanes = useRef<HTMLDivElement>(null);
   const press = useRef<{ x: number; pointer: number; moved: boolean } | null>(null);
   /** Set by a drag's release, so the click that follows it does nothing. */
   const dropped = useRef(false);
+  /** Whether the last press on the bars was a touch. */
+  const touched = useRef(false);
+  /** The bar under a pointer, as drawn (a drag's shift included). */
+  const barOf = (clientX: number) =>
+    lanes.current ? Math.floor((clientX - lanes.current.getBoundingClientRect().left) / px) - shift : 0;
   const click = (e: ReactMouseEvent) => {
     if (dropped.current) {
       dropped.current = false;
       return;
     }
-    // Inspect the track and play from here.
+    // Inspect the track, play from here and pick the bar for the Notes panel.
     p.onSelect(row.path);
     if (lanes.current) p.onSeek(e.clientX, lanes.current.getBoundingClientRect().left);
+    p.onPick(row, barOf(e.clientX), touched.current);
+  };
+  const doubleClick = (e: ReactMouseEvent) => {
+    if (dropped.current) return;
+    p.onAudition(row, barOf(e.clientX));
   };
 
   const begin = (e: ReactPointerEvent<HTMLElement>) => {
+    touched.current = e.pointerType !== 'mouse';
     if (e.button !== 0 || !row.wait) return;
     // Touch scrolls the lanes; only the grip drags there.
     if (e.pointerType !== 'mouse' && !(e.target as HTMLElement).closest('[data-grip]')) return;
@@ -435,6 +499,7 @@ function Row(p: RowsProps & { row: TrackRow; drag: number }) {
       className={cn('flex border-b border-border/60', selected && 'bg-accent/40')}
       style={{ height: rowH }}
       data-row={row.name}
+      data-picked-bar={pickedBar ?? undefined}
     >
       <div
         className={cn(
@@ -483,19 +548,24 @@ function Row(p: RowsProps & { row: TrackRow; drag: number }) {
               style={{
                 left: from * px,
                 width: Math.max(1, (to - from) * px - (px > 6 ? 1 : 0)),
-                top: phone ? 10 : 6,
-                bottom: phone ? 10 : 6,
-                background: withAlpha(color, isSilent ? 0.15 : selected ? 0.75 : 0.5),
+                top: inset,
+                bottom: inset,
+                // With the notes drawn on it, the bar steps back so they read.
+                background: withAlpha(color, notesOn ? (isSilent ? 0.08 : selected ? 0.32 : 0.2) : isSilent ? 0.15 : selected ? 0.75 : 0.5),
                 borderLeft: `2px solid ${withAlpha(color, isSilent ? 0.3 : 1)}`,
                 pointerEvents: 'auto',
                 touchAction: 'pan-x pan-y',
               }}
-              title={row.wait ? `${row.name}: bars ${from + 1} to ${to}. Drag to move the entry (wait: ${row.wait.value})` : `${row.name}: bars ${from + 1} to ${to}`}
+              title={
+                `${row.name}: bars ${from + 1} to ${to}. Click a bar to pick it, double-click to hear it alone` +
+                (row.wait ? `. Drag to move the entry (wait: ${row.wait.value})` : '')
+              }
               onPointerDown={begin}
               onPointerMove={move}
               onPointerUp={(e) => end(e)}
               onPointerCancel={(e) => end(e, true)}
               onClick={click}
+              onDoubleClick={doubleClick}
             />
           ))}
           {row.wait && row.spans.length > 0 && (
@@ -535,8 +605,142 @@ function Row(p: RowsProps & { row: TrackRow; drag: number }) {
             </span>
           )}
         </div>
+        {notesOn && preview && (
+          <NotesCanvas
+            preview={preview}
+            px={px}
+            shift={shift}
+            color={color}
+            faded={isSilent}
+            top={inset + 2}
+            height={rowH - 2 * inset - 4}
+            scroller={p.scroller}
+            namesW={p.namesW}
+            lanesW={p.lanesW}
+            viewW={p.viewW}
+          />
+        )}
+        {pickedBar != null && (
+          // Over the notes, and moving with a drag like the bars do.
+          <div className="pointer-events-none absolute inset-y-0 left-0" style={{ right: 0, transform: shift ? `translateX(${shift * px}px)` : undefined }}>
+            <div
+              data-picked=""
+              className="pointer-events-none absolute rounded-sm"
+              style={{
+                left: pickedBar * px,
+                width: Math.max(2, px - (px > 6 ? 1 : 0)),
+                top: inset - 2,
+                bottom: inset - 2,
+                boxShadow: `inset 0 0 0 1.5px ${fgAlpha(0.85)}`,
+              }}
+            />
+            {playButton && (
+              <button
+                type="button"
+                className="absolute z-[1] flex items-center justify-center rounded-full shadow"
+                style={{
+                  left: pickedBar * px + px / 2 - playSize / 2,
+                  top: (rowH - playSize) / 2,
+                  width: playSize,
+                  height: playSize,
+                  background: GRUVBOX.bg1,
+                  color,
+                  pointerEvents: 'auto',
+                  border: `1px solid ${withAlpha(color, 0.8)}`,
+                }}
+                title={`Hear bar ${pickedBar + 1} of ${row.name} alone`}
+                aria-label={`Hear bar ${pickedBar + 1} of ${row.name} alone`}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  p.onAudition(row, pickedBar);
+                }}
+              >
+                <Play className="size-3.5" fill="currentColor" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
+  );
+}
+
+/**
+ * A track's notes inside its bars, a tiny piano roll: time across, pitch from
+ * the track's lowest note to its highest. One canvas as wide as the visible
+ * lanes, kept under the view as it scrolls, so a 300-bar score costs no more
+ * than a short one.
+ */
+function NotesCanvas(p: {
+  preview: NotePreview;
+  px: number;
+  shift: number;
+  color: string;
+  faded: boolean;
+  top: number;
+  height: number;
+  scroller: RefObject<HTMLDivElement | null>;
+  namesW: number;
+  lanesW: number;
+  viewW: number;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const { preview, px, shift, color, faded, height, scroller, namesW, lanesW, viewW } = p;
+  useEffect(() => {
+    const el = scroller.current;
+    const cv = ref.current;
+    if (!el || !cv) return;
+    let raf = 0;
+    const draw = () => {
+      raf = 0;
+      const left = Math.min(el.scrollLeft, lanesW);
+      const w = Math.max(0, Math.min(el.clientWidth - namesW, lanesW - left));
+      const h = Math.max(1, height);
+      const dpr = window.devicePixelRatio || 1;
+      cv.style.left = `${left}px`;
+      cv.style.width = `${w}px`;
+      const cw = Math.round(w * dpr);
+      const ch = Math.round(h * dpr);
+      if (cv.width !== cw) cv.width = cw;
+      if (cv.height !== ch) cv.height = ch;
+      const ctx = cv.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = color;
+      ctx.globalAlpha = faded ? 0.35 : 1;
+      const { notes, count, low, high } = preview;
+      const range = high - low;
+      const noteH = Math.max(1.5, Math.min(4, h / (range + 1)));
+      const gap = px > 12 ? 1 : 0;
+      const off = shift * px - left;
+      for (let i = 0; i < count; i++) {
+        const x0 = notes[i * 3] * px + off;
+        if (x0 > w) break; // in time order: the rest is off to the right
+        const x1 = notes[i * 3 + 1] * px + off;
+        if (x1 < 0) continue;
+        const y = range > 0 ? ((high - notes[i * 3 + 2]) / range) * (h - noteH) : (h - noteH) / 2;
+        ctx.fillRect(x0, y, Math.max(1, x1 - x0 - gap), noteH);
+      }
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(draw);
+    };
+    draw();
+    el.addEventListener('scroll', schedule, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', schedule);
+      cancelAnimationFrame(raf);
+    };
+  }, [preview, px, shift, color, faded, height, scroller, namesW, lanesW, viewW]);
+  return (
+    <canvas
+      ref={ref}
+      data-notes={preview.count}
+      className="pointer-events-none absolute"
+      style={{ top: p.top, height: Math.max(1, height), left: 0, width: 0 }}
+    />
   );
 }
 

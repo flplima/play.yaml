@@ -81,6 +81,13 @@ export interface PlayOptions {
    * the sample library is not installed, or a program failed to load.
    */
   onOrchestraFallback?: (trackNames: string[]) => void;
+  /**
+   * An audition: play only these tracks, by name, whatever the preview's
+   * mute and solo say (`setMutedTracks` is left as it is).
+   */
+  only?: ReadonlySet<string>;
+  /** Stop by itself at this beat: no loop, notes past it are left out. */
+  endBeat?: number;
 }
 
 /**
@@ -181,7 +188,11 @@ async function startRun(
   const speed = opts.speed && opts.speed > 0 ? opts.speed : 1;
   const startBeat = Math.max(0, opts.startBeat ?? 0);
   const range = opts.range;
-  const loopOn = Boolean(opts.loop || range);
+  const only = opts.only;
+  const stopAt = opts.endBeat ?? Infinity;
+  const loopOn = opts.endBeat == null && Boolean(opts.loop || range);
+  /** Whether a track's notes are left out now: muted, or not in the audition. */
+  const silent = (name: string) => (only ? !only.has(name) : mutedTracks.has(name));
   const Tone = await loadTone();
   await Tone.start(); // Resume the audio context (requires a user gesture).
 
@@ -277,7 +288,7 @@ async function startRun(
   const loadOrchestraFor = async (s: CompiledSong) => {
     const fallen: string[] = [];
     orchestra = await prepareVpo(ctx, httpAssets, s, {
-      onlyTracks: s.tracks.filter((t) => !isRouted(t)).map((t) => t.name),
+      onlyTracks: s.tracks.filter((t) => !isRouted(t) && (!only || only.has(t.name))).map((t) => t.name),
       onMissing: (name, err) => {
         fallen.push(name);
         console.warn(`"${name}" plays on a synth preset — the orchestra could not load:`, err);
@@ -341,6 +352,8 @@ async function startRun(
       for (const note of track.timeline) {
         endBeat = Math.max(endBeat, note.time + note.duration);
       }
+      // An audition builds nothing for the tracks it leaves out.
+      if (only && !only.has(track.name)) continue;
 
       if (output) {
         usedOutputs.add(output);
@@ -376,10 +389,10 @@ async function startRun(
             }, atBeat(control.time)));
           }
           for (const note of track.timeline) {
-            if (note.time < from || note.time >= to) continue;
+            if (note.time < from || note.time >= to || note.time >= stopAt) continue;
             register(gen, transport.schedule((time) => {
               sendAt(time, () => {
-                if (mutedTracks.has(track.name)) return;
+                if (silent(track.name)) return;
                 // Track the score's dynamics with expression, so velocity means
                 // something on instruments that ignore it. Only resend on change.
                 if (expressionByChannel.get(chKey) !== note.velocity) {
@@ -399,7 +412,7 @@ async function startRun(
                 output.send([NOTE_OFF | ch, note.midi, 0]);
                 activeNotes.delete(key(note.midi));
               });
-            }, atBeat(note.time + note.duration)));
+            }, atBeat(Math.min(note.time + note.duration, stopAt))));
           }
         });
       } else {
@@ -426,13 +439,13 @@ async function startRun(
             }, atBeat(control.time)));
           }
           for (const note of track.timeline) {
-            if (note.time < from || note.time >= to) continue;
+            if (note.time < from || note.time >= to || note.time >= stopAt) continue;
             register(gen, transport.schedule((time) => {
               // One bad voice must never break the transport's callback batch —
               // an uncaught throw here silences every event after it in the tick.
-              if (mutedTracks.has(track.name)) return;
+              if (silent(track.name)) return;
               try {
-                voice.play(note, time, seconds(note.time, note.time + note.duration));
+                voice.play(note, time, seconds(note.time, Math.min(note.time + note.duration, stopAt)));
               } catch (err) {
                 console.warn(`Voice failed (${track.name} @${note.time}):`, err);
               }
@@ -504,7 +517,7 @@ async function startRun(
   // A sections document with a forever-loop plays its intro once and cycles
   // from loopStartBeats; classic documents cycle the whole song.
   const applyEnds = (s: CompiledSong, gen: number, endBeat: number, minBeat = 0) => {
-    const songEnd = Math.max(s.lengthBeats, endBeat);
+    const songEnd = Number.isFinite(stopAt) ? stopAt : Math.max(s.lengthBeats, endBeat);
     if (loopOn && songEnd > 0) {
       looping = true;
       loopStartBeat = Math.min(range ? range.from : (s.loopStartBeats ?? 0), songEnd);
