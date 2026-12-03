@@ -4,7 +4,7 @@
  * Editor: the YAML stays the only truth, and every control here writes back
  * the one value it changed (core's edit.ts), through the Code tab's editor.
  */
-import { useState, type MutableRefObject } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react';
 import type { CompiledSong, SourcePath, TextEdit } from '@play.yaml/core';
 import type { PlaybackHandle } from './player';
 import Timeline from './Timeline';
@@ -27,6 +27,8 @@ export interface VisualEditorProps {
   /** Show a range of the text on the Code tab. */
   onReveal: (from: number, to: number) => void;
   setStatus: (message: string | null) => void;
+  /** Undo (or redo) the last change in the Code tab's history, which holds this tab's edits too. */
+  onUndo: (redo: boolean) => void;
 }
 
 /**
@@ -38,8 +40,26 @@ export type TrackPath = SourcePath;
 
 export default function VisualEditor(props: VisualEditorProps) {
   const [selected, setSelected] = useState<TrackPath | null>(null);
+  // Another score: its tracks are not this one's. A score that stops compiling
+  // mid-edit keeps the selection, so only a new title counts.
+  const title = useRef(props.song?.title);
+  useEffect(() => {
+    if (!props.song || props.song.title === title.current) return;
+    title.current = props.song.title;
+    setSelected(null);
+  }, [props.song]);
+  // Ctrl/Cmd+Z here reaches the same history as the Code tab. A text field keeps its own undo.
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const t = e.target as HTMLElement;
+    if (t.closest('input, textarea, [contenteditable="true"]')) return;
+    const key = e.key.toLowerCase();
+    if (key !== 'z' && key !== 'y') return;
+    e.preventDefault();
+    props.onUndo(key === 'y' || e.shiftKey);
+  };
   return (
-    <div className="grid h-full min-h-0 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] bg-background">
+    <div onKeyDown={onKeyDown} tabIndex={-1} className="grid h-full outline-none min-h-0 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] bg-background">
       <div className="min-h-0 overflow-hidden border-b border-border">
         <Timeline {...props} selected={selected} onSelect={setSelected} />
       </div>
@@ -47,6 +67,7 @@ export default function VisualEditor(props: VisualEditorProps) {
         <Inspector
           text={props.text}
           selected={selected}
+          onSelect={setSelected}
           onEdit={props.onEdit}
           onReveal={props.onReveal}
           setStatus={props.setStatus}
