@@ -894,7 +894,7 @@ export default function App() {
             aria-label="Main view"
             className="h-auto w-full shrink-0 justify-start gap-0 rounded-none border-b border-border bg-card p-0"
           >
-            {([['editor', 'Editor'], ['code', 'Code'], ['roll', 'Piano roll'], ['score', 'Score'], ['harmony', 'Harmony']] as const).map(([id, label]) => (
+            {([['code', 'Code'], ['editor', 'Editor'], ['roll', 'Piano roll'], ['score', 'Score'], ['harmony', 'Harmony']] as const).map(([id, label]) => (
               <TabsTrigger
                 key={id}
                 value={id}
