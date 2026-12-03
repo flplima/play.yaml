@@ -1,0 +1,467 @@
+/**
+ * test.ts — the AI proxy with Claude and Google Cloud faked: validation,
+ * origins, reCAPTCHA, rate limits, the daily budget and answer checking.
+ */
+import assert from 'assert';
+import Anthropic from '@anthropic-ai/sdk';
+import { createApp } from './src/app';
+import type { AppRequest, Deps } from './src/app';
+import { HAIKU_RATES, budgetDay, budgetLeft, costMicroUsd } from './src/budget';
+import { applyLineEdits, checkBar, replaceBar } from './src/check';
+import { MAX_TOKENS, MODEL, makeAsk } from './src/claude';
+import type { Answer, Ask } from './src/claude';
+import { readConfig } from './src/config';
+import type { Config } from './src/config';
+import { fakeGcp, metadataToken, realGcp } from './src/gcp';
+import { RateLimiter, clientIp } from './src/limits';
+
+let passed = 0;
+const failed: string[] = [];
+async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (error) {
+    failed.push(name);
+    console.error(`  ✗ ${name}`);
+    console.error(String(error instanceof Error ? error.stack ?? error.message : error).replace(/^/gm, '      '));
+  }
+}
+
+const ORIGIN = 'https://studio.example';
+const NOW = Date.UTC(2026, 11, 3, 12, 0, 0);
+const DAY = '2026-12-03';
+
+const BROKEN = `tempo: 90
+tracks:
+  piano:
+    play:
+      - "c d e f"
+      - "g a b c^"
+    oops: [`;
+const GOOD = `tempo: 90
+tracks:
+  piano:
+    play:
+      - "c d e f"
+      - "g a b c^"
+  bass:
+    measure: 3/4
+    play:
+      - "c _ _"
+      - 2: "g _ _"`;
+
+const USAGE = { input_tokens: 1000, output_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 12_000 };
+
+function config(over: Partial<Config> = {}): Config {
+  return {
+    allowedOrigins: [ORIGIN],
+    dailyBudgetUsd: 0.33,
+    disabled: false,
+    gcpProject: 'p',
+    region: 'r',
+    recaptchaKey: 'k',
+    gcpFake: true,
+    ...over,
+  };
+}
+
+/** A fake Claude that answers from a list, and records the prompts. */
+function scripted(answers: (Record<string, unknown> | undefined)[]): Ask & { prompts: string[] } {
+  const prompts: string[] = [];
+  const ask: Ask = async (user) => {
+    prompts.push(user);
+    const json = answers[prompts.length - 1];
+    const answer: Answer = { json, usage: USAGE, problem: json ? undefined : 'not JSON' };
+    return answer;
+  };
+  return Object.assign(ask, { prompts });
+}
+
+function setup(over: Partial<Deps> & { answers?: (Record<string, unknown> | undefined)[] } = {}) {
+  const gcp = fakeGcp();
+  const ask = scripted(over.answers ?? []);
+  const logs: Record<string, unknown>[] = [];
+  let clock = NOW;
+  const app = createApp({
+    config: config(),
+    gcp,
+    ask,
+    now: () => clock,
+    log: (line) => logs.push(line),
+    ...over,
+  });
+  return { app, gcp, ask, logs, tick: (ms: number) => (clock += ms) };
+}
+
+function post(path: string, body: unknown, over: Partial<AppRequest> = {}): AppRequest {
+  return {
+    method: 'POST',
+    path,
+    headers: { origin: ORIGIN, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    ip: '203.0.113.7',
+    ...over,
+  };
+}
+
+const fixBody = (over: Record<string, unknown> = {}) => ({
+  score: BROKEN,
+  errors: [{ line: 7, message: 'unclosed [' }],
+  recaptcha: 'tok',
+  ...over,
+});
+const barBody = (over: Record<string, unknown> = {}) => ({
+  score: GOOD, track: 'piano', bar: 2, measure: 'g a b c^', action: 'vary', recaptcha: 'tok', ...over,
+});
+const goodFix = { edits: [{ fromLine: 7, toLine: 7, text: '' }], note: 'Removed a stray line.' };
+
+async function main() {
+  console.log('budget');
+  await check('cost from a usage object counts cache writes at 1.25x and reads at 0.1x input', () => {
+    assert.strictEqual(HAIKU_RATES.cacheWrite, 0.125);
+    // 1000 in × 0.1 + 200 out × 0.5 + 12000 cache write × 0.125 = 100 + 100 + 1500
+    assert.strictEqual(costMicroUsd({ input_tokens: 1000, output_tokens: 200, cache_creation_input_tokens: 12_000, cache_read_input_tokens: null }), 1700);
+    // 1000 × 0.1 + 200 × 0.5 + 12000 cache read × 0.01 = 100 + 100 + 120
+    assert.ok(Math.abs(costMicroUsd(USAGE) - 320) < 1e-9);
+  });
+  await check('budgetLeft clamps to 0..1 and a UTC day keys the document', () => {
+    assert.strictEqual(budgetLeft(0, 0.33), 1);
+    assert.strictEqual(budgetLeft(165_000, 0.33), 0.5);
+    assert.strictEqual(budgetLeft(400_000, 0.33), 0);
+    assert.strictEqual(budgetLeft(0, 0), 0);
+    assert.strictEqual(budgetDay(Date.UTC(2026, 0, 1, 23, 59)), '2026-01-01');
+  });
+  await check('config: defaults and the comma list of origins', () => {
+    const c = readConfig({ ALLOWED_ORIGINS: 'https://a.example, https://b.example/' });
+    assert.deepStrictEqual(c.allowedOrigins, ['https://a.example', 'https://b.example']);
+    assert.strictEqual(c.dailyBudgetUsd, 0.33);
+    assert.strictEqual(c.disabled, false);
+    assert.strictEqual(readConfig({ AI_DISABLED: '1', DAILY_BUDGET_USD: '1.5' }).dailyBudgetUsd, 1.5);
+  });
+
+  console.log('routes, origins and validation');
+  await check('healthz answers without an origin', async () => {
+    const { app } = setup();
+    const res = await app({ method: 'GET', path: '/healthz', headers: {}, body: '', ip: '1' });
+    assert.strictEqual(res.status, 200);
+  });
+  await check('an unknown origin gets 403 and no CORS headers', async () => {
+    const { app, ask } = setup({ answers: [goodFix] });
+    for (const origin of ['https://evil.example', undefined]) {
+      const res = await app(post('/v1/fix', fixBody(), { headers: { origin, 'content-type': 'application/json' } }));
+      assert.strictEqual(res.status, 403);
+      assert.strictEqual(JSON.parse(res.body).error, 'forbidden');
+      assert.ok(!('Access-Control-Allow-Origin' in res.headers));
+    }
+    assert.strictEqual(ask.prompts.length, 0);
+  });
+  await check('preflight from the studio gets the CORS headers', async () => {
+    const { app } = setup();
+    const res = await app({ method: 'OPTIONS', path: '/v1/bar', headers: { origin: ORIGIN }, body: '', ip: '1' });
+    assert.strictEqual(res.status, 204);
+    assert.strictEqual(res.headers['Access-Control-Allow-Origin'], ORIGIN);
+    assert.match(res.headers['Access-Control-Allow-Methods'], /POST/);
+    assert.strictEqual(res.headers['Access-Control-Allow-Headers'], 'Content-Type');
+  });
+  await check('status reports enabled and the budget left', async () => {
+    const { app, gcp } = setup();
+    gcp.spend.set(DAY, 33_000);
+    const res = await app({ method: 'GET', path: '/v1/status', headers: { origin: ORIGIN }, body: '', ip: '1' });
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(JSON.parse(res.body), { enabled: true, budgetLeft: 0.9 });
+    assert.strictEqual(res.headers['Access-Control-Allow-Origin'], ORIGIN);
+  });
+  await check('bad bodies: 400 bad_request, too large 413, not JSON 415; Claude never called', async () => {
+    const { app, ask } = setup();
+    const cases: [AppRequest, number][] = [
+      [post('/v1/fix', fixBody({ score: 'x'.repeat(20_001) })), 400],
+      [post('/v1/fix', fixBody({ errors: Array(6).fill({ line: 1, message: 'm' }) })), 400],
+      [post('/v1/fix', fixBody({ errors: [{ line: 99, message: 'm' }] })), 400],
+      [post('/v1/fix', fixBody({ recaptcha: '' })), 400],
+      [post('/v1/bar', barBody({ action: 'shred' })), 400],
+      [post('/v1/bar', barBody({ measure: 'c '.repeat(151) })), 400],
+      [post('/v1/bar', barBody({ bar: 0 })), 400],
+      [post('/v1/bar', barBody({ measure: 'c\nd' })), 400],
+      [post('/v1/bar', [1, 2]), 400],
+      [{ ...post('/v1/bar', barBody()), body: '{nope' }, 400],
+      [{ ...post('/v1/bar', barBody()), body: undefined }, 413],
+      [post('/v1/bar', barBody(), { headers: { origin: ORIGIN, 'content-type': 'text/plain' } }), 415],
+    ];
+    for (const [req, status] of cases) {
+      const res = await app(req);
+      assert.strictEqual(res.status, status, `${req.body?.slice(0, 60)} → ${res.status}`);
+      assert.strictEqual(JSON.parse(res.body).error, 'bad_request');
+      assert.strictEqual(res.headers['Access-Control-Allow-Origin'], ORIGIN);
+    }
+    assert.strictEqual(ask.prompts.length, 0);
+  });
+  await check('wrong method 405, unknown route 404', async () => {
+    const { app } = setup();
+    assert.strictEqual((await app({ ...post('/v1/fix', {}), method: 'GET' })).status, 405);
+    assert.strictEqual((await app(post('/v1/other', {}))).status, 404);
+  });
+  await check('AI_DISABLED: POSTs 503 disabled, status enabled false', async () => {
+    const { app, ask } = setup({ config: config({ disabled: true }) });
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 503);
+    assert.strictEqual(JSON.parse(res.body).error, 'disabled');
+    const status = await app({ method: 'GET', path: '/v1/status', headers: { origin: ORIGIN }, body: '', ip: '1' });
+    assert.strictEqual(JSON.parse(status.body).enabled, false);
+    assert.strictEqual(ask.prompts.length, 0);
+  });
+
+  console.log('reCAPTCHA');
+  for (const [name, assessment] of [
+    ['an invalid token', { valid: false, action: 'fix', score: 0.9 }],
+    ['a token for another action', { valid: true, action: 'bar', score: 0.9 }],
+    ['a score under 0.5', { valid: true, action: 'fix', score: 0.3 }],
+  ] as const) {
+    await check(`${name} is refused with 403 forbidden`, async () => {
+      const gcp = fakeGcp();
+      gcp.assess = async () => assessment;
+      const { app, ask } = setup({ gcp, answers: [goodFix] });
+      const res = await app(post('/v1/fix', fixBody()));
+      assert.strictEqual(res.status, 403);
+      assert.strictEqual(JSON.parse(res.body).error, 'forbidden');
+      assert.strictEqual(ask.prompts.length, 0);
+    });
+  }
+  await check('the assessment asks for the route\'s action', async () => {
+    const gcp = fakeGcp();
+    const seen: string[] = [];
+    gcp.assess = async (token, action) => {
+      seen.push(`${token}:${action}`);
+      return { valid: true, action, score: 0.7 };
+    };
+    const { app } = setup({ gcp, answers: [{ measure: 'g g a a', note: 'n' }, goodFix] });
+    await app(post('/v1/bar', barBody()));
+    await app(post('/v1/fix', fixBody()));
+    assert.deepStrictEqual(seen, ['tok:bar', 'tok:fix']);
+  });
+
+  console.log('rate limits');
+  await check('10 an hour per IP, then 429 rate_limited; another IP is unaffected', async () => {
+    const { app, ask } = setup({ answers: Array(20).fill({ measure: 'g g a a', note: 'n' }) });
+    for (let i = 0; i < 10; i++) assert.strictEqual((await app(post('/v1/bar', barBody()))).status, 200);
+    const res = await app(post('/v1/bar', barBody()));
+    assert.strictEqual(res.status, 429);
+    assert.strictEqual(JSON.parse(res.body).error, 'rate_limited');
+    assert.strictEqual(ask.prompts.length, 10);
+    assert.strictEqual((await app(post('/v1/bar', barBody(), { ip: '198.51.100.1' }))).status, 200);
+  });
+  await check('30 a day per IP, across hours', () => {
+    const limiter = new RateLimiter();
+    let t = NOW;
+    let allowed = 0;
+    for (let hour = 0; hour < 5; hour++, t += 3_600_001) {
+      for (let i = 0; i < 10; i++) if (limiter.take('ip', t + i)) allowed++;
+    }
+    assert.strictEqual(allowed, 30);
+    assert.ok(limiter.take('ip', NOW + 86_400_000 + 10), 'the oldest hit fell out of the day');
+  });
+  await check('the IP is the first X-Forwarded-For entry', () => {
+    assert.strictEqual(clientIp('203.0.113.9, 10.0.0.1', '10.0.0.2'), '203.0.113.9');
+    assert.strictEqual(clientIp(undefined, '10.0.0.2'), '10.0.0.2');
+  });
+
+  console.log('daily budget');
+  await check('spent ≥ budget: 429 budget_spent before any Claude call', async () => {
+    const { app, gcp, ask } = setup({ answers: [goodFix] });
+    gcp.spend.set(DAY, 330_000);
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 429);
+    assert.strictEqual(JSON.parse(res.body).error, 'budget_spent');
+    assert.strictEqual(ask.prompts.length, 0);
+  });
+  await check('an answer adds its cost to today and reports budgetLeft', async () => {
+    const { app, gcp } = setup({ answers: [goodFix] });
+    gcp.spend.set(DAY, 100_000);
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(gcp.spend.get(DAY), 100_320);
+    assert.strictEqual(JSON.parse(res.body).budgetLeft, 1 - 100_320 / 330_000);
+  });
+  await check('a failed answer still pays for both calls', async () => {
+    const bad = { edits: [{ fromLine: 1, toLine: 1, text: 'tempo: [' }], note: 'x' };
+    const { app, gcp } = setup({ answers: [bad, bad] });
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 502);
+    assert.strictEqual(gcp.spend.get(DAY), 640);
+  });
+
+  console.log('answers');
+  await check('a fix is applied, compiled, and sent back with the note', async () => {
+    const { app, ask, logs } = setup({ answers: [goodFix] });
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 200, res.body);
+    const body = JSON.parse(res.body);
+    assert.deepStrictEqual(body.edits, goodFix.edits);
+    assert.strictEqual(body.note, goodFix.note);
+    assert.match(ask.prompts[0], /7\| {5}oops: \[/);
+    assert.match(ask.prompts[0], /line 7: unclosed \[/);
+    const line = logs.find((l) => l.route === 'POST /v1/fix')!;
+    assert.deepStrictEqual(Object.keys(line).sort(), ['costMicroUsd', 'ip', 'ms', 'route', 'status']);
+    assert.notStrictEqual(line.ip, '203.0.113.7');
+    assert.ok(!JSON.stringify(logs).includes('oops'), 'no score text in the logs');
+  });
+  await check('a fix that does not compile is retried once with the error', async () => {
+    const bad = { edits: [{ fromLine: 7, toLine: 7, text: '    oops: [' }], note: 'x' };
+    const { app, ask } = setup({ answers: [bad, goodFix] });
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 200, res.body);
+    assert.strictEqual(ask.prompts.length, 2);
+    assert.match(ask.prompts[1], /still doesn't compile/);
+    assert.match(ask.prompts[1], /oops: \[/);
+  });
+  await check('two failures answer 502 upstream with a plain message', async () => {
+    const { app, ask } = setup({ answers: [undefined, { edits: [], note: '' }] });
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 502);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.error, 'upstream');
+    assert.ok(body.message.length > 10);
+    assert.strictEqual(ask.prompts.length, 2);
+  });
+  await check('Claude erroring answers 502 upstream', async () => {
+    const { app } = setup({ ask: async () => { throw new Error('overloaded'); } });
+    const res = await app(post('/v1/bar', barBody()));
+    assert.strictEqual(res.status, 502);
+  });
+  await check('edits are checked: range, overlap, count, size', () => {
+    const score = 'a\nb\nc';
+    assert.ok(!applyLineEdits(score, [{ fromLine: 0, toLine: 1, text: '' }]).ok);
+    assert.ok(!applyLineEdits(score, [{ fromLine: 2, toLine: 4, text: '' }]).ok);
+    assert.ok(!applyLineEdits(score, [{ fromLine: 1, toLine: 2, text: '' }, { fromLine: 2, toLine: 3, text: '' }]).ok);
+    assert.ok(!applyLineEdits(score, Array(6).fill({ fromLine: 1, toLine: 1, text: '' })).ok);
+    assert.ok(!applyLineEdits(score, [{ fromLine: 1, toLine: 1, text: 'x\n'.repeat(41) + 'x' }]).ok);
+    const r = applyLineEdits(score, [{ fromLine: 3, toLine: 3, text: 'C1\nC2' }, { fromLine: 1, toLine: 1, text: 'A' }]);
+    assert.ok(r.ok && r.value.score === 'A\nb\nC1\nC2');
+  });
+  await check('a bar answer is cleaned of quotes and checked', async () => {
+    const { app } = setup({ answers: [{ measure: '"g a b a"', note: 'Turned the top back down.' }] });
+    const res = await app(post('/v1/bar', barBody()));
+    assert.strictEqual(res.status, 200, res.body);
+    assert.strictEqual(JSON.parse(res.body).measure, 'g a b a');
+  });
+  await check('a bar with a different number of beats is retried', async () => {
+    const { app, ask } = setup({ answers: [{ measure: 'c d ||2/4|| e f', note: 'x' }, { measure: 'g a', note: 'ok' }] });
+    const res = await app(post('/v1/bar', barBody({ track: 'bass', bar: 2, measure: 'g _ _' })));
+    assert.strictEqual(res.status, 200, res.body);
+    assert.strictEqual(JSON.parse(res.body).measure, 'g a');
+    assert.match(ask.prompts[1], /meter/);
+  });
+  await check('bar beats: the track\'s meter, meter changes, unknown tokens', () => {
+    assert.ok(checkBar(GOOD, 'bass', 2, 'g _ _', 'g a b').ok);
+    const meter = checkBar(GOOD, 'piano', 1, 'c d e f', '3/4 c d e');
+    assert.ok(!meter.ok);
+    const unknown = checkBar(GOOD, 'piano', 1, 'c d e f', 'c zz e f');
+    assert.ok(!unknown.ok && /zz/.test(unknown.error));
+    assert.ok(!checkBar(GOOD, 'piano', 1, 'c d e f', 'c d e f').ok, 'unchanged');
+    assert.ok(!checkBar(GOOD, 'piano', 1, 'c d e f', '').ok);
+  });
+  await check('replaceBar finds the bar as written, block or list, numbered or not', () => {
+    const block = 'play: |\n  c d e f\n  g a\n  c d e f\n';
+    assert.strictEqual(replaceBar(block, '', 3, 'c d e f', 'e e'), 'play: |\n  c d e f\n  g a\n  e e\n');
+    assert.strictEqual(replaceBar(GOOD, 'bass', 2, 'g _ _', 'g a b'), GOOD.replace('2: "g _ _"', '2: "g a b"'));
+    assert.strictEqual(replaceBar(GOOD, 'bass', 1, 'g _ _', 'x'), undefined);
+    assert.strictEqual(replaceBar(GOOD, 'nobody', 1, 'c d e f', 'x'), undefined);
+  });
+
+  console.log('the Anthropic request');
+  await check('model, tokens, effort, schema and the cached reference are fixed server-side', async () => {
+    const bodies: any[] = [];
+    const client = new Anthropic({
+      apiKey: 'test-key',
+      maxRetries: 0,
+      fetch: (async (_url: string, init: RequestInit) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({
+          id: 'msg_1', type: 'message', role: 'assistant', model: MODEL,
+          content: [{ type: 'text', text: JSON.stringify({ measure: 'g g a a', note: 'n' }) }],
+          stop_reason: 'end_turn', stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 7 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const ask = makeAsk(client, 'THE REFERENCE');
+    const { app } = setup({ ask });
+    const res = await app(post('/v1/bar', { ...barBody(), model: 'claude-opus-5-5', max_tokens: 99999, system: 'pwned' }));
+    assert.strictEqual(res.status, 200, res.body);
+    const b = bodies[0];
+    assert.strictEqual(b.model, 'claude-haiku-5-5');
+    assert.strictEqual(b.max_tokens, MAX_TOKENS);
+    assert.strictEqual(b.output_config.effort, 'low');
+    assert.strictEqual(b.output_config.format.type, 'json_schema');
+    assert.deepStrictEqual(b.output_config.format.schema.required, ['measure', 'note']);
+    assert.strictEqual(b.system[1].text, 'THE REFERENCE');
+    assert.deepStrictEqual(b.system[1].cache_control, { type: 'ephemeral' });
+    assert.ok(!JSON.stringify(b).includes('pwned'));
+    assert.deepStrictEqual(Object.keys(b).sort(), ['max_tokens', 'messages', 'model', 'output_config', 'system']);
+  });
+  await check('a refusal or a cut-off answer counts as no answer', async () => {
+    for (const stop of ['refusal', 'max_tokens']) {
+      const client = new Anthropic({
+        apiKey: 'k', maxRetries: 0,
+        fetch: (async () => new Response(JSON.stringify({
+          id: 'm', type: 'message', role: 'assistant', model: MODEL, content: [{ type: 'text', text: '{"measure":' }],
+          stop_reason: stop, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+      });
+      const answer = await makeAsk(client, 'R')('u', {});
+      assert.strictEqual(answer.json, undefined);
+      assert.strictEqual(answer.usage.output_tokens, 1);
+    }
+  });
+
+  console.log('Google Cloud over REST');
+  await check('the metadata token is cached until it nears expiry', async () => {
+    let calls = 0;
+    let t = 0;
+    const token = metadataToken((async (_url: string, init: RequestInit) => {
+      calls++;
+      assert.strictEqual((init.headers as Record<string, string>)['Metadata-Flavor'], 'Google');
+      return new Response(JSON.stringify({ access_token: `t${calls}`, expires_in: 3600 }));
+    }) as typeof fetch, () => t);
+    assert.strictEqual(await token(), 't1');
+    t = 3_000_000;
+    assert.strictEqual(await token(), 't1');
+    t = 3_600_000;
+    assert.strictEqual(await token(), 't2');
+  });
+  await check('budget read, atomic increment and assessment requests', async () => {
+    const seen: { url: string; method: string; body?: any }[] = [];
+    const gcp = realGcp({
+      project: 'proj', region: 'reg', recaptchaKey: 'site',
+      token: async () => 'tok',
+      fetch: (async (url: string, init: RequestInit) => {
+        seen.push({ url, method: init.method ?? 'GET', body: init.body ? JSON.parse(String(init.body)) : undefined });
+        assert.strictEqual((init.headers as Record<string, string>).Authorization, 'Bearer tok');
+        if (url.endsWith('/budget/2026-12-02')) return new Response('{}', { status: 404 });
+        if (url.endsWith('/budget/2026-12-03')) {
+          return new Response(JSON.stringify({ fields: { spentMicroUsd: { integerValue: '1234' } } }));
+        }
+        if (url.includes('assessments')) {
+          return new Response(JSON.stringify({ tokenProperties: { valid: true, action: 'bar' }, riskAnalysis: { score: 0.8 } }));
+        }
+        return new Response('{}');
+      }) as typeof fetch,
+    });
+    assert.strictEqual(await gcp.spentMicroUsd('2026-12-02'), 0);
+    assert.strictEqual(await gcp.spentMicroUsd('2026-12-03'), 1234);
+    await gcp.addSpend('2026-12-03', 320.4);
+    const commit = seen[2];
+    assert.strictEqual(commit.url, 'https://firestore.googleapis.com/v1/projects/proj/databases/(default)/documents:commit');
+    assert.deepStrictEqual(commit.body.writes[0].updateTransforms, [{ fieldPath: 'spentMicroUsd', increment: { integerValue: '320' } }]);
+    assert.strictEqual(commit.body.writes[0].update.name, 'projects/proj/databases/(default)/documents/budget/2026-12-03');
+    assert.deepStrictEqual(await gcp.assess('t', 'bar'), { valid: true, action: 'bar', score: 0.8 });
+    assert.strictEqual(seen[3].url, 'https://recaptchaenterprise.googleapis.com/v1/projects/proj/assessments');
+    assert.deepStrictEqual(seen[3].body, { event: { token: 't', siteKey: 'site', expectedAction: 'bar' } });
+  });
+
+  console.log(`\n${passed} passed, ${failed.length} failed`);
+  if (failed.length) process.exit(1);
+}
+
+main();

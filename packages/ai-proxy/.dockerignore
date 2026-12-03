@@ -1,0 +1,3 @@
+# Only the bundle goes in the image.
+*
+!dist/

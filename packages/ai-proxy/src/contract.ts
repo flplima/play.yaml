@@ -30,7 +30,7 @@ export interface FixRequest {
   recaptcha: string;
 }
 
-/** Replace lines fromLine..toLine (1-based, inclusive) with `text` (its own lines, no trailing newline). */
+/** Replace lines fromLine..toLine (1-based, inclusive) with `text` (its own lines, no trailing newline); an empty `text` deletes them. */
 export interface LineEdit {
   fromLine: number;
   toLine: number;
