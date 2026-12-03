@@ -47,6 +47,7 @@ import { loadRoutes, routeKey, saveRoutes, MidiRoute, RouteMap } from './routes'
 import { encodeMp3, renderSong } from './render';
 import { renderScore, scoreXml } from './score';
 import { barAtCursor, buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
+import { trackColor } from './palette';
 import { codeAssist, liveKeys, LiveKeys } from './codeExtensions';
 import { revealRange, showDiagnostics } from './diagnostics';
 import { parseScore } from './parseScore';
@@ -478,6 +479,9 @@ export default function App() {
     noteSpans.current = buildNoteSpans(text);
     let lastKey = '';
     let lastBeatValue = -1;
+    // Each track's colour, as on the piano roll; redone when a live edit swaps the song.
+    let coloured: CompiledSong | null = null;
+    let colorOf = new Map<string, string>();
     // The piano roll reaches the screen a frame after this read (React renders,
     // then draws), so the clock leads by one frame more: 8 ms at 120 Hz, 33 ms
     // on a phone that manages 30 fps.
@@ -495,11 +499,22 @@ export default function App() {
         setCurrentBeat(beat);
       }
       const active = noteSpans.current.filter((s) => beat >= s.startBeat && beat < s.endBeat);
+      const live = liveSong.current ?? song;
+      if (live !== coloured) {
+        coloured = live;
+        colorOf = new Map(live.tracks.map((t, i) => [t.name, trackColor(i)]));
+        lastKey = '';
+      }
       const key = active.map((s) => `${s.kind}:${s.from}-${s.to}`).join(',');
       if (key !== lastKey) {
         lastKey = key;
         editorView.current?.dispatch({
-          effects: setPlayingNotes.of(active.map(({ from, to, kind, startBeat, endBeat }) => ({ from, to, kind, startBeat, endBeat }))),
+          effects: setPlayingNotes.of(
+            active.map(({ from, to, kind, startBeat, endBeat, track }) => ({
+              from, to, kind, startBeat, endBeat,
+              color: track !== undefined ? colorOf.get(track) : live.tracks.length === 1 ? trackColor(0) : undefined,
+            })),
+          ),
         });
       }
       if (editorView.current) setPlayhead(editorView.current, beat);
