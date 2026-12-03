@@ -11,7 +11,7 @@ import type { PlaybackHandle } from './player';
 import Timeline from './Timeline';
 import Inspector from './Inspector';
 import Mixer from './Mixer';
-import NoteEditor from './NoteEditor';
+import NoteEditor, { type NoteAi } from './NoteEditor';
 
 export interface VisualEditorProps {
   /** The score as written: what the Code tab shows. */
@@ -40,6 +40,8 @@ export interface VisualEditorProps {
   onLoopRange: (range: { from: number; to: number } | null) => void;
   /** Play one track alone between two beats, then stop. */
   onAudition: (track: TrackPath, fromBeat: number, toBeat: number) => void;
+  /** The Notes panel's AI menu; absent when AI is not configured. */
+  ai?: NoteAi;
 }
 
 /** The panel under the timeline. */
@@ -151,6 +153,7 @@ export default function VisualEditor(props: VisualEditorProps) {
               onReveal={props.onReveal}
               setStatus={props.setStatus}
               onAudition={props.onAudition}
+              ai={props.ai}
             />
           )}
         </div>
