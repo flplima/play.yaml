@@ -3,9 +3,11 @@
  * and of number scrubbing. The player and the components need a browser; these don't.
  */
 import assert from 'assert';
-import { applyEdits, parseYamlWithSource, setValue } from '@play.yaml/core';
+import { applyEdits, compileDoc, parseYamlWithSource, setValue } from '@play.yaml/core';
 import { dragValue, findTargets, mapCursor, numberSpec, stepSize, stepValue } from './src/scrubValue';
 import { barsToBeats, snapToBar, stepBar } from './src/transport';
+import { effectiveProps, isNewScore, listTracks, ownValue } from './src/inspect';
+import type { EffectiveProp } from './src/inspect';
 
 let passed = 0;
 function check(name: string, fn: () => void): void {
@@ -154,6 +156,107 @@ check('mapCursor keeps the cursor in place around a rewritten number', () => {
   assert.strictEqual(mapCursor(9, 7, 9, 3), 10);
   assert.strictEqual(mapCursor(20, 7, 9, 3), 21);
   assert.strictEqual(mapCursor(9, 7, 10, 1), 8);
+});
+
+// ── the inspector's effective props ────────────────────────────────────
+
+const INSPECT = `title: Inherit
+tempo: 100
+dynamic: piano
+tracks:
+  hands:
+    preset: harp
+    octave: 3
+    set: staccato, oct up
+    tracks:
+      left:
+        velocity: 70
+        play: "1"
+      right:
+        play: "1"
+  drums:
+    kit: 808
+    play: "bd"
+  empty:
+`;
+const inspectDoc = parseYamlWithSource(INSPECT).doc;
+const prop = (path: (string | number)[], key: string): EffectiveProp =>
+  effectiveProps(inspectDoc, path)!.props.find((p) => p.key === key)!;
+const origin = (p: EffectiveProp) => (typeof p.origin === 'string' ? p.origin : p.origin.name);
+
+check('effectiveProps: a key written on the track is its own', () => {
+  assert.deepStrictEqual(prop(['tracks', 'hands', 'tracks', 'left'], 'velocity'), { key: 'velocity', value: 70, origin: 'own' });
+  assert.deepStrictEqual(prop([], 'tempo'), { key: 'tempo', value: 100, origin: 'own' });
+});
+check('effectiveProps: a key on the document is inherited from "song"', () => {
+  const tempo = prop(['tracks', 'drums'], 'tempo');
+  assert.strictEqual(tempo.value, 100);
+  assert.deepStrictEqual(tempo.origin, { from: [], name: 'song' });
+});
+check('effectiveProps: a nested track inherits through its parent, set: line included', () => {
+  const right = ['tracks', 'hands', 'tracks', 'right'];
+  assert.strictEqual(prop(right, 'preset').value, 'harp');
+  assert.strictEqual(origin(prop(right, 'preset')), 'hands');
+  // octave: 3, then "oct up" on the same track.
+  assert.deepStrictEqual(prop(right, 'octave'), { key: 'octave', value: 4, origin: { from: ['tracks', 'hands'], name: 'hands' }, via: 'set' });
+  assert.strictEqual(prop(right, 'gate').value, 0.4);
+  assert.strictEqual(prop(right, 'gate').via, 'set');
+});
+check('effectiveProps: a set: line on the track itself is own, by set', () => {
+  assert.deepStrictEqual(prop(['tracks', 'hands'], 'octave'), { key: 'octave', value: 4, origin: 'own', via: 'set' });
+});
+check('effectiveProps: unset props take the compiler defaults', () => {
+  assert.deepStrictEqual(prop(['tracks', 'drums'], 'scale'), { key: 'scale', value: 'c major', origin: 'default' });
+  assert.deepStrictEqual(prop([], 'preset'), { key: 'preset', value: 'piano', origin: 'default' });
+  assert.deepStrictEqual(prop([], 'strum'), { key: 'strum', value: 0.03, origin: 'default' });
+  assert.strictEqual(prop(['tracks', 'empty'], 'tempo').value, 100, 'a track written with nothing under it');
+});
+check('effectiveProps: velocity comes from a dynamic, unless a velocity is written above it', () => {
+  const drums = prop(['tracks', 'drums'], 'velocity');
+  assert.deepStrictEqual(drums, { key: 'velocity', value: 48, origin: { from: [], name: 'song' }, via: 'dynamic' });
+  assert.strictEqual(prop([], 'velocity').origin, 'own');
+  assert.strictEqual(prop(['tracks', 'hands', 'tracks', 'left'], 'velocity').value, 70);
+});
+check('effectiveProps: a kit sends the track to channel 10 with no program', () => {
+  assert.deepStrictEqual(prop(['tracks', 'drums'], 'channel'), { key: 'channel', value: 10, origin: 'own', via: 'kit' });
+  assert.strictEqual(prop(['tracks', 'drums'], 'program').value, undefined);
+  assert.deepStrictEqual(prop(['tracks', 'hands'], 'program'), { key: 'program', value: 46, origin: 'own', via: 'preset' });
+});
+check('effectiveProps agrees with the compiler on what it plays', () => {
+  const song = compileDoc(inspectDoc as never);
+  for (const track of song.tracks) {
+    const path = track.name === 'drums' ? ['tracks', 'drums'] : ['tracks', 'hands', 'tracks', track.name];
+    const program = prop(path, 'program').value;
+    assert.strictEqual(program, track.program, `${track.name} program`);
+    assert.strictEqual(prop(path, 'preset').value, track.preset, `${track.name} preset`);
+    const velocity = prop(path, 'velocity').value;
+    assert.strictEqual(velocity, track.timeline[0].velocity, `${track.name} velocity`);
+  }
+});
+check('effectiveProps is undefined where there is no track', () => {
+  assert.strictEqual(effectiveProps(inspectDoc, ['tracks', 'nope']), undefined);
+  assert.strictEqual(effectiveProps(inspectDoc, ['tracks']), undefined);
+  assert.strictEqual(effectiveProps(inspectDoc, ['title', 'x']), undefined);
+});
+check('effectiveProps reports a set: line core refuses and goes on', () => {
+  const doc = parseYamlWithSource('set: wibble wobble\ntracks:\n  a:\n    tempo: 90\n    play: "1"\n').doc;
+  const result = effectiveProps(doc, ['tracks', 'a'])!;
+  assert.strictEqual(result.problems.length, 1);
+  assert.strictEqual(result.props.find((p) => p.key === 'tempo')!.value, 90);
+});
+check('listTracks walks the tree in written order', () => {
+  assert.deepStrictEqual(listTracks(inspectDoc).map((t) => `${t.depth}:${t.name}`),
+    ['0:song', '1:hands', '2:left', '2:right', '1:drums', '1:empty']);
+});
+check('ownValue reads only what the track writes', () => {
+  assert.deepStrictEqual(ownValue(inspectDoc, ['tracks', 'hands'], 'octave'), { present: true, value: 3 });
+  assert.deepStrictEqual(ownValue(inspectDoc, ['tracks', 'hands'], 'tempo'), { present: false, value: undefined });
+});
+check('isNewScore tells an edit from another score', () => {
+  assert.strictEqual(isNewScore(INSPECT, INSPECT.replace('tempo: 100', 'tempo: 120')), false);
+  assert.strictEqual(isNewScore(INSPECT, INSPECT.replace('    octave: 3\n', '')), false);
+  assert.strictEqual(isNewScore(INSPECT, SCORE), true);
+  assert.strictEqual(isNewScore(INSPECT, INSPECT), false);
 });
 
 console.log(`${passed} checks passed.`);
