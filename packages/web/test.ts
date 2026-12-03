@@ -15,9 +15,13 @@ import { completeScore, hoverScore } from './src/codeAssist';
 import { cursorAt } from './src/codeContext';
 import { KEY_DOCS } from './src/codeDocs';
 import { barRangesAt } from './src/swapFlash';
-import { barAtCursor } from './src/noteSpans';
 import { controlNames, curveOf, tempoCurve, trackLanes } from './src/lanesModel';
 import { searchCommands } from './src/commandSearch';
+import { barAtCursor, buildNoteSpans } from './src/noteSpans';
+import {
+  barBlocks, barLeaves, fillRest, joinLeaf, measureEdit, namesOctave, restLeaf, spellNote, splitLeaf, transposeLeaf,
+  writtenMidi,
+} from './src/noteEdit';
 
 let passed = 0;
 function check(name: string, fn: () => void): void {
@@ -468,5 +472,78 @@ check('knobs and faders know what they can turn', () => {
   assert.ok(of('b', 'humanize').locked, 'a mapping is not one number');
   assert.strictEqual(of('a', 'humanize').value, undefined);
 });
+// ---- noteEdit: one bar of one track, edited token by token ----
+
+{
+  const cores = (m: string) => barLeaves(m, 4).map((l) => `${l.kind}:${l.core}@${l.start}`);
+  check('a bar reads into leaves at their beats, groups subdivided and marks skipped', () => {
+    assert.deepStrictEqual(cores('g5 _ e5 c5'), ['note:g5@0', 'hold:_@1', 'note:e5@2', 'note:c5@3']);
+    assert.deepStrictEqual(cores('{c d} ~ ||oct up|| [c e g] 1'), ['note:c@0', 'note:d@0.5', 'rest:~@1', 'other:[c e g]@2', 'other:1@3']);
+    assert.deepStrictEqual(cores('c4: d ~'), ['note:c4@0', 'note:d@2', 'rest:~@3']);
+    const blocks = barBlocks(barLeaves('_ _ e ~', 4));
+    assert.deepStrictEqual(blocks.map((b) => [b.leaf, b.start, b.end, b.carried]), [[0, 0, 2, true], [2, 2, 3, false]]);
+  });
+
+  const edit = (m: string, fn: (m: string, l: ReturnType<typeof barLeaves>, i: number) => string | null, i: number) =>
+    fn(m, barLeaves(m, 4), i);
+  check('moving a note keeps how it is spelled: octave written or not, sharps or flats', () => {
+    assert.strictEqual(edit('g5 _ e5 c5', (m, l, i) => transposeLeaf(m, l, i, 1), 2), 'g5 _ f5 c5');
+    assert.strictEqual(edit('g5 _ e5 c5', (m, l, i) => transposeLeaf(m, l, i, -1), 3), 'g5 _ e5 b4');
+    assert.strictEqual(edit('c ~ eb ~', (m, l, i) => transposeLeaf(m, l, i, -1), 2), 'c ~ d ~');
+    assert.strictEqual(edit('c ~ eb ~', (m, l, i) => transposeLeaf(m, l, i, 1), 0), 'c# ~ eb ~');
+    assert.strictEqual(edit('d ~ eb ~', (m, l, i) => transposeLeaf(m, l, i, -1), 2), 'd ~ d ~');
+    assert.strictEqual(edit('db e', (m, l, i) => transposeLeaf(m, l, i, 2), 0), 'eb e');
+    assert.strictEqual(edit('b c', (m, l, i) => transposeLeaf(m, l, i, 1), 0), 'c^ c');
+    assert.strictEqual(edit('_c> d', (m, l, i) => transposeLeaf(m, l, i, 12), 0), 'c> d');
+    assert.strictEqual(edit('{c5 d5}: e5', (m, l, i) => transposeLeaf(m, l, i, 12), 1), '{c5 d6}: e5');
+    assert.strictEqual(edit('[c e g] d', (m, l, i) => transposeLeaf(m, l, i, 1), 0), null);
+  });
+
+  check('a note turns into a rest with its holds; a rest takes a note; split and join', () => {
+    assert.strictEqual(edit('g5 _ e5 c5', restLeaf, 0), '~ ~ e5 c5');
+    assert.strictEqual(edit('g5: _. e5', restLeaf, 0), '~: ~. e5');
+    assert.strictEqual(edit('c> d', restLeaf, 0), '~ d');
+    assert.strictEqual(edit('c ~: e', (m, l, i) => fillRest(m, l, i, 'f#5'), 1), 'c f#5: e');
+    assert.strictEqual(edit('c ~ e', (m, l, i) => fillRest(m, l, i, '[c e]'), 1), null);
+    assert.strictEqual(edit('g _ _ e', splitLeaf, 0), 'g g _ e');
+    assert.strictEqual(edit('g: e', splitLeaf, 0), '{g g}: e');
+    assert.strictEqual(edit('g> e', splitLeaf, 0), null);
+    assert.strictEqual(edit('g _ e: c', joinLeaf, 0), 'g _ _: c');
+    assert.strictEqual(edit('g ~ e', joinLeaf, 0), null);
+  });
+
+  check('spelling a new note: with its octave, or relative to the track octave', () => {
+    assert.strictEqual(spellNote(76, { explicit: true }), 'e5');
+    assert.strictEqual(spellNote(63, { explicit: true, flats: true }), 'eb4');
+    assert.strictEqual(spellNote(64, { explicit: false }), 'e');
+    assert.strictEqual(spellNote(76, { explicit: false }), 'e^');
+    assert.strictEqual(spellNote(40, { explicit: false }), 'e--');
+    assert.strictEqual(writtenMidi('e--'), 40);
+    assert.strictEqual(writtenMidi('_e5'), 64);
+    assert.ok(namesOctave('e5') && !namesOctave('e^'));
+  });
+
+  check('a measure edit quotes a plain YAML bar once it needs quotes, and every edit compiles', () => {
+    const score = 'tracks:\n  a:\n    play:\n      - c5 d5 e5 f5\n      - "g5 _ e5 c5"\n  b:\n    octave: 2\n    play: |\n      c ~ g ~\n';
+    const spans: { from: number; to: number; track?: string }[] = [];
+    barAtCursor(score, 0);
+    buildNoteSpans(score, (b) => spans.push(b));
+    assert.deepStrictEqual(spans.map((s) => s.track), ['a', 'a', 'b']);
+    const plain = spans[0];
+    const cases: [typeof plain, string, string][] = [
+      [plain, 'c5 d5 e5 {f5 f5}', '- "c5 d5 e5 {f5 f5}"'],
+      [plain, 'c5: d5 e5', '- "c5: d5 e5"'],
+      [plain, 'c5 d5 e5 f#5', '- c5 d5 e5 f#5\n'],
+      [spans[1], '~ ~ e5 c5', '- "~ ~ e5 c5"'],
+      [spans[2], 'c {g g} g ~', '      c {g g} g ~\n'],
+    ];
+    for (const [span, measure, expected] of cases) {
+      const next = applyEdits(score, [measureEdit(score, span.from, span.to, measure)]);
+      assert.ok(next.includes(expected), next);
+      const { doc, source } = parseYamlWithSource(next);
+      compileDoc(doc, { source });
+    }
+  });
+}
 
 console.log(`${passed} checks passed.`);

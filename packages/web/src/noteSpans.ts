@@ -24,6 +24,10 @@ export interface BarSpan {
   from: number;
   to: number;
   startBeat: number;
+  /** The track it belongs to: its key under `tracks:`; undefined for the document's own play. */
+  track?: string;
+  /** The bar's length in beats. */
+  beats?: number;
 }
 
 /** One token that takes time: a note (or chord), a hold or a rest. */
@@ -100,7 +104,7 @@ export function buildNoteSpans(text: string, onBar?: (bar: BarSpan) => void): No
         if (idx === -1) idx = text.indexOf(m); // e.g. play: declared after tracks:
         if (idx === -1) continue;
         cursor = idx + m.length;
-        onBar?.({ from: idx, to: cursor, startBeat: (wait + mi) * measureBeats });
+        onBar?.({ from: idx, to: cursor, startBeat: (wait + mi) * measureBeats, track, beats: measureBeats });
 
         const tokens = tokenSpans(m).filter((t) => !isMarkToken(t.text));
         const slots = divideByWeight(tokens.map((t) => t.text), measureBeats);
