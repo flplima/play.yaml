@@ -49,6 +49,8 @@ import { renderScore, scoreXml } from './score';
 import { barAtCursor, buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
 import { trackColor } from './palette';
 import { barRangesAt, flash, swapFlashExtension, SwapLanding } from './swapFlash';
+import CommandPalette, { type Command } from './CommandPalette';
+import type { TrackPath } from './VisualEditor';
 import { codeAssist, liveKeys, LiveKeys } from './codeExtensions';
 import { revealRange, showDiagnostics } from './diagnostics';
 import { parseScore } from './parseScore';
@@ -589,6 +591,26 @@ export default function App() {
   };
   useTransportKeys({ toggle: togglePlay, restart, step: stepBars });
 
+  // ── the Editor tab's loop range and track audition ───────────────────
+  const setLoopRange = (range: { from: number; to: number } | null) => {
+    if (!range) {
+      setLoopOn(false);
+      return;
+    }
+    setLoopFrom(Math.max(1, Math.min(range.from, range.to)));
+    setLoopTo(Math.max(range.from, range.to));
+    setLoopOn(true);
+  };
+  /** Play one track alone between two beats, then stop. Filled in by the audition feature. */
+  const audition = (track: TrackPath, fromBeat: number, toBeat: number) => {
+    void track;
+    void fromBeat;
+    void toBeat;
+  };
+
+  // ── the command palette (Ctrl/Cmd+K) ──────────────────────────────────
+  const commands: Command[] = [];
+
   // Live-coding keys, while the editor has focus.
   keys.current = {
     // Stopped: play from the cursor's bar. Playing: send the edit now instead
@@ -922,6 +944,9 @@ export default function App() {
               onSeek={seekTo}
               onReveal={revealText}
               setStatus={setStatus}
+              loopRange={loopOn ? { from: rangeFrom, to: rangeTo } : null}
+              onLoopRange={setLoopRange}
+              onAudition={audition}
             />
           </TabsContent>
           <TabsContent
@@ -1099,6 +1124,7 @@ export default function App() {
         e.target.value = ''; // the same file again is still a change
       }}
     />
+      <CommandPalette commands={commands} />
     </TooltipProvider>
   );
 }

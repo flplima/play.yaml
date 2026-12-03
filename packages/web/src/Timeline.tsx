@@ -12,14 +12,16 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { Maximize2, Repeat, ZoomIn, ZoomOut } from 'lucide-react';
 import { sectionSpans } from '@play.yaml/core';
-import type { SectionSpan } from '@play.yaml/core';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type { VisualEditorProps, TrackPath } from './VisualEditor';
-import { GRUVBOX, TRACK_COLORS, fgAlpha, trackColor, withAlpha } from './palette';
+import { GRUVBOX, fgAlpha, trackColor, withAlpha } from './palette';
 import { parseScore } from './parseScore';
 import { setMutedTracks } from './player';
 import { usePhone } from './usePhone';
+import TimelineLanes from './TimelineLanes';
+import Ruler from './TimelineRuler';
+import Sections from './SectionsLane';
 import {
   barPosition, barStart, labelEvery, mayChangeMeter, silenced, trackRows, uniformBars, waitEdits, writtenBars,
 } from './timelineModel';
@@ -28,6 +30,13 @@ import type { BarMap, TrackRow } from './timelineModel';
 export interface TimelineProps extends VisualEditorProps {
   selected: TrackPath | null;
   onSelect: (track: TrackPath) => void;
+  /** Mute and solo, by row key (the track's path joined by NUL), owned by VisualEditor so the mixer shares them. */
+  muted: ReadonlySet<string>;
+  soloed: ReadonlySet<string>;
+  setMuted: (update: (m: ReadonlySet<string>) => ReadonlySet<string>) => void;
+  setSoloed: (update: (s: ReadonlySet<string>) => ReadonlySet<string>) => void;
+  /** A bar of a track was picked (for the note editor). `bar` is 0-based. */
+  onPickBar: (track: TrackPath, bar: number) => void;
 }
 
 const MIN_PX = 1.5;
@@ -100,12 +109,11 @@ export default function Timeline(props: TimelineProps) {
   const rows = useMemo(() => (song ? trackRows(song, doc, map, sections) : []), [song, doc, map, sections]);
 
   // ── mute and solo, preview only ────────────────────────────────────────
-  const [muted, setMuted] = useState<ReadonlySet<string>>(new Set());
-  const [soloed, setSoloed] = useState<ReadonlySet<string>>(new Set());
+  const { muted, soloed, setMuted, setSoloed } = props;
   useEffect(() => setMutedTracks(silenced(rows, muted, soloed)), [rows, muted, soloed]);
   useEffect(() => () => setMutedTracks(new Set()), []);
-  const onMute = useCallback((key: string) => setMuted((m) => toggled(m, key)), []);
-  const onSolo = useCallback((key: string) => setSoloed((s) => toggled(s, key)), []);
+  const onMute = useCallback((key: string) => setMuted((m) => toggled(m, key)), [setMuted]);
+  const onSolo = useCallback((key: string) => setSoloed((s) => toggled(s, key)), [setSoloed]);
   const silent = useMemo(() => silenced(rows, muted, soloed), [rows, muted, soloed]);
 
   // ── zoom ───────────────────────────────────────────────────────────────
@@ -228,8 +236,8 @@ export default function Timeline(props: TimelineProps) {
             style={{ color: GRUVBOX.yellow }}
             title="Mute and solo are for listening only. Click to hear every track again."
             onClick={() => {
-              setMuted(new Set());
-              setSoloed(new Set());
+              setMuted(() => new Set());
+              setSoloed(() => new Set());
             }}
           >
             {phone ? `${silent.size} muted ×` : `${silent.size} silent · reset`}
@@ -266,8 +274,8 @@ export default function Timeline(props: TimelineProps) {
               {sections.length ? 'sections · tracks' : 'tracks'}
             </div>
             <div className="relative border-b border-border" style={{ width: lanesW }}>
-              <Ruler map={map} px={px} every={every} height={rulerH} grid={grid} onSeek={seekAt} />
-              {sections.length > 0 && <Sections spans={sections} px={px} top={rulerH} height={sectionH} onSeek={(bar) => onSeek(barStart(map, bar))} />}
+              <Ruler map={map} px={px} every={every} height={rulerH} grid={grid} onSeek={seekAt} loopRange={props.loopRange} onLoopRange={props.onLoopRange} />
+              {sections.length > 0 && <Sections spans={sections} px={px} top={rulerH} height={sectionH} onSeek={(bar) => onSeek(barStart(map, bar))} text={text} onEdit={onEdit} setStatus={setStatus} />}
               <div
                 className="pointer-events-none absolute inset-y-0 left-0 z-10 w-px"
                 style={{ transform: `translateX(${headX}px)`, background: GRUVBOX.yellow, boxShadow: `0 0 4px ${GRUVBOX.yellow}` }}
@@ -305,6 +313,9 @@ export default function Timeline(props: TimelineProps) {
             onDrop={write}
           />
 
+          {/* Tempo and per-track curves (TimelineLanes.tsx). */}
+          <TimelineLanes song={song} text={text} map={map} px={px} namesW={namesW} lanesW={lanesW} selected={selected} phone={phone} />
+
           {/* The playhead, and where the loop starts, across every lane. */}
           {loopX != null && (
             <div
@@ -328,87 +339,6 @@ export default function Timeline(props: TimelineProps) {
     </div>
   );
 }
-
-// ── the ruler ────────────────────────────────────────────────────────────
-
-const Ruler = memo(function Ruler(p: {
-  map: BarMap;
-  px: number;
-  every: number;
-  height: number;
-  grid: CSSProperties;
-  onSeek: (clientX: number, lanesLeft: number) => void;
-}) {
-  const labels: number[] = [];
-  for (let b = 0; b < p.map.starts.length; b += p.every) labels.push(b);
-  return (
-    <div
-      className="absolute inset-x-0 top-0 cursor-pointer select-none"
-      style={{ height: p.height, ...p.grid }}
-      title="Click to play from this bar"
-      onClick={(e) => p.onSeek(e.clientX, e.currentTarget.getBoundingClientRect().left)}
-    >
-      {labels.map((b) => (
-        <span
-          key={b}
-          className="absolute bottom-0.5 pl-1 font-mono text-[10px] leading-none text-muted-foreground"
-          style={{ left: b * p.px }}
-        >
-          {b + 1}
-        </span>
-      ))}
-    </div>
-  );
-});
-
-// ── the sections lane ────────────────────────────────────────────────────
-
-/** A colour per section name, in the order they first come. */
-function sectionColors(spans: SectionSpan[]): Map<string, string> {
-  const colors = new Map<string, string>();
-  for (const s of spans) if (!colors.has(s.name)) colors.set(s.name, TRACK_COLORS[(colors.size + 3) % TRACK_COLORS.length]);
-  return colors;
-}
-
-const Sections = memo(function Sections(p: {
-  spans: SectionSpan[];
-  px: number;
-  top: number;
-  height: number;
-  onSeek: (bar: number) => void;
-}) {
-  const colors = useMemo(() => sectionColors(p.spans), [p.spans]);
-  return (
-    <div className="absolute inset-x-0" style={{ top: p.top, height: p.height }}>
-      {p.spans.map((s, i) =>
-        s.bars > 0 ? (
-          <button
-            key={i}
-            type="button"
-            className="absolute top-0.5 flex items-center overflow-hidden whitespace-nowrap rounded-sm px-1 text-left text-[10px] font-medium leading-none"
-            style={{
-              left: s.startBar * p.px,
-              width: Math.max(1, s.bars * p.px - 1),
-              height: p.height - 4,
-              background: withAlpha(colors.get(s.name)!, s.forever ? 0.18 : 0.3),
-              border: s.forever ? `1px dashed ${withAlpha(colors.get(s.name)!, 0.8)}` : undefined,
-              color: GRUVBOX.fg,
-            }}
-            title={`${s.name}${s.pass ? ` (pass ${s.pass + 1})` : ''}: bars ${s.startBar + 1} to ${s.startBar + s.bars}${s.forever ? ', loops forever' : ''}`}
-            onClick={() => p.onSeek(s.startBar)}
-          >
-            {s.bars * p.px > 18 && (
-              <span className="truncate">
-                {s.name}
-                {s.pass > 0 && <span className="opacity-60"> ×{s.pass + 1}</span>}
-              </span>
-            )}
-          </button>
-        ) : null,
-      )}
-    </div>
-  );
-});
 
 // ── the track rows ───────────────────────────────────────────────────────
 

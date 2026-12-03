@@ -15,3 +15,7 @@ Thumbs.db
 # (notably the dev server PORT), so a fresh clone works without one.
 .env
 .env.local
+
+# Playwright
+packages/web/test-results/
+packages/web/playwright-report/
