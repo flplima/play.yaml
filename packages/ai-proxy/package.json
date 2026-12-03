@@ -1,0 +1,23 @@
+{
+  "name": "@play.yaml/ai-proxy",
+  "version": "1.0.0",
+  "description": "The HTTP service behind the studio's AI features: holds the Anthropic key, checks every answer with the compiler, and caps abuse and spending",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node dist/server.mjs",
+    "test": "tsc --noEmit && tsx test.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0"
+  },
+  "devDependencies": {
+    "@play.yaml/core": "^1.0.0",
+    "@types/node": "^20.0.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "license": "MIT"
+}
