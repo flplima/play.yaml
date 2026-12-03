@@ -1,6 +1,6 @@
 /**
  * server.ts: the entry point. Listens on $PORT (default 8080) and runs the
- * proxy.
+ * proxy, or the budget guard when ROLE=guard.
  */
 import http from 'node:http';
 import Anthropic from '@anthropic-ai/sdk';
@@ -9,6 +9,7 @@ import type { AppRequest } from './app';
 import { makeAsk } from './claude';
 import { readConfig } from './config';
 import { fakeGcp, realGcp } from './gcp';
+import { handleAlert } from './guard';
 import { MAX_BODY_BYTES, clientIp } from './limits';
 import { loadReference } from './reference';
 
@@ -37,7 +38,21 @@ function main(): void {
 
   let handler: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>;
 
-  {
+  if (process.env.ROLE === 'guard') {
+    handler = async (req, res) => {
+      const body = (await readBody(req, MAX_BODY_BYTES)) ?? '';
+      if (req.method === 'GET' && req.url === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+        return;
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(405).end();
+        return;
+      }
+      const result = await handleAlert(body, gcp);
+      res.writeHead(result.status).end();
+    };
+  } else {
     // The SDK reads ANTHROPIC_API_KEY (and ANTHROPIC_BASE_URL, for a local stub).
     const client = new Anthropic({ maxRetries: 1, timeout: 25_000 });
     const app = createApp({ config, gcp, ask: makeAsk(client, loadReference()) });
@@ -66,7 +81,7 @@ function main(): void {
     });
   });
   server.listen(port, () => {
-    console.log(JSON.stringify({ event: 'listening', role: 'proxy', port }));
+    console.log(JSON.stringify({ event: 'listening', role: process.env.ROLE === 'guard' ? 'guard' : 'proxy', port }));
   });
   const stop = () => server.close(() => process.exit(0));
   process.on('SIGTERM', stop);

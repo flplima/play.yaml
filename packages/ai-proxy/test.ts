@@ -1,6 +1,7 @@
 /**
  * test.ts — the AI proxy with Claude and Google Cloud faked: validation,
- * origins, reCAPTCHA, rate limits, the daily budget and answer checking.
+ * origins, reCAPTCHA, rate limits, the daily budget, answer checking and
+ * the budget guard.
  */
 import assert from 'assert';
 import Anthropic from '@anthropic-ai/sdk';
@@ -13,6 +14,7 @@ import type { Answer, Ask } from './src/claude';
 import { readConfig } from './src/config';
 import type { Config } from './src/config';
 import { fakeGcp, metadataToken, realGcp } from './src/gcp';
+import { handleAlert, readAlert } from './src/guard';
 import { RateLimiter, clientIp } from './src/limits';
 
 let passed = 0;
@@ -458,6 +460,53 @@ async function main() {
     assert.deepStrictEqual(await gcp.assess('t', 'bar'), { valid: true, action: 'bar', score: 0.8 });
     assert.strictEqual(seen[3].url, 'https://recaptchaenterprise.googleapis.com/v1/projects/proj/assessments');
     assert.deepStrictEqual(seen[3].body, { event: { token: 't', siteKey: 'site', expectedAction: 'bar' } });
+  });
+
+  console.log('budget guard');
+  const alert = (costAmount: number, budgetAmount = 10) =>
+    JSON.stringify({ message: { data: Buffer.from(JSON.stringify({ costAmount, budgetAmount })).toString('base64') } });
+  const openPolicy = () => ({
+    etag: 'e1',
+    bindings: [
+      { role: 'roles/run.invoker', members: ['allUsers', 'serviceAccount:ci@p.iam.gserviceaccount.com'] },
+      { role: 'roles/run.viewer', members: ['allUsers'] },
+    ],
+  });
+  await check('under 100% leaves the service open', async () => {
+    const gcp = fakeGcp();
+    gcp.policies.set('ai-proxy', openPolicy());
+    for (const cost of [0, 5, 9.99]) {
+      const r = await handleAlert(alert(cost), gcp, () => {});
+      assert.deepStrictEqual(r, { status: 204, action: 'under_budget' });
+    }
+    assert.deepStrictEqual(gcp.policies.get('ai-proxy'), openPolicy());
+  });
+  await check('at 100% allUsers leaves run.invoker only, and again is a no-op', async () => {
+    const gcp = fakeGcp();
+    gcp.policies.set('ai-proxy', openPolicy());
+    const logs: Record<string, unknown>[] = [];
+    assert.deepStrictEqual(await handleAlert(alert(10), gcp, (l) => logs.push(l)), { status: 204, action: 'closed' });
+    const after = gcp.policies.get('ai-proxy')!;
+    assert.deepStrictEqual(after.bindings, [
+      { role: 'roles/run.invoker', members: ['serviceAccount:ci@p.iam.gserviceaccount.com'] },
+      { role: 'roles/run.viewer', members: ['allUsers'] },
+    ]);
+    assert.strictEqual(after.etag, 'e1');
+    assert.strictEqual(logs[0].action, 'closed');
+    assert.deepStrictEqual(await handleAlert(alert(12), gcp, () => {}), { status: 204, action: 'already_closed' });
+  });
+  await check('a binding left empty is dropped', async () => {
+    const gcp = fakeGcp();
+    gcp.policies.set('ai-proxy', { bindings: [{ role: 'roles/run.invoker', members: ['allUsers'] }] });
+    await handleAlert(alert(11), gcp, () => {});
+    assert.deepStrictEqual(gcp.policies.get('ai-proxy')!.bindings, []);
+  });
+  await check('not an alert: 204, nothing touched; a Cloud failure: 500 so Pub/Sub retries', async () => {
+    const gcp = fakeGcp();
+    assert.strictEqual((await handleAlert('{"message":{}}', gcp, () => {})).action, 'ignored');
+    assert.strictEqual(readAlert('nope'), undefined);
+    gcp.getServicePolicy = async () => { throw new Error('403'); };
+    assert.deepStrictEqual(await handleAlert(alert(10), gcp, () => {}), { status: 500, action: 'error' });
   });
 
   console.log(`\n${passed} passed, ${failed.length} failed`);
