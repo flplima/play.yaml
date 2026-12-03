@@ -72,6 +72,8 @@ import { isIOS, usePhone, useVisualViewport } from './usePhone';
 import { PhoneHeader, PhoneTabBar, PlayerBar, SymbolBar, type MainTab } from './PhoneBars';
 import SoundSheet from './SoundSheet';
 import MoreSheet from './MoreSheet';
+import { AiConsent, AiWaiting, FixButton } from './AiControls';
+import { useAi, type BarTarget } from './useAi';
 
 /** Stable, so the editor is not reconfigured on every render (that would drop the lint state). `linter(null)` is the state `setDiagnostics` writes to. */
 const editorExtensions = [yaml(), codeAssist, playingNoteExtension, swapFlashExtension, linter(null), lintGutter()];
@@ -157,7 +159,8 @@ export default function App() {
   // and a failure stays until the next action.
   useEffect(() => {
     if (!status || status.endsWith('…') || /^Could not|failed/i.test(status)) return;
-    const timer = window.setTimeout(() => setStatus(null), 4000);
+    // The AI's note is a sentence to read: it stays longer.
+    const timer = window.setTimeout(() => setStatus(null), status.startsWith('AI') ? 8000 : 4000);
     return () => window.clearTimeout(timer);
   }, [status]);
   const [playing, setPlaying] = useState(false);
@@ -297,6 +300,11 @@ export default function App() {
       userEvent: 'input.visual',
     });
   };
+
+  // AI: fix the compile errors, or rewrite the bar the Notes panel shows.
+  const ai = useAi({ editorView, applyEdits, setStatus });
+  const [aiBar, setAiBar] = useState<BarTarget | null>(null);
+  const hasError = diagnostics.some((d) => d.severity === 'error');
 
   // Hot-swap: while playing, an edit that compiles cleanly splices into the
   // running transport at an upcoming bar boundary — no Stop→Play. Debounced
@@ -698,6 +706,23 @@ export default function App() {
     { id: 'undo', title: 'Undo', keys: 'Mod+Z', keywords: 'edit revert', run: toEditor(undo) },
     { id: 'redo', title: 'Redo', keys: redoKeys, keywords: 'edit again', run: toEditor(redo) },
 
+    ...(!ai.available
+      ? []
+      : ai.busy
+        ? [{ id: 'ai-cancel', title: 'AI: cancel', keys: 'Esc', keywords: 'stop abort', run: () => ai.cancel() }]
+        : [
+            ...(hasError ? [{ id: 'ai-fix', title: 'Fix errors with AI', keywords: 'repair compile claude', run: () => ai.fix() }] : []),
+            // "This bar" is the one the Notes panel shows.
+            ...(mainTab === 'editor' && aiBar && song
+              ? (['vary', 'simplify', 'ornament'] as const).map((action) => ({
+                  id: `ai-${action}`,
+                  title: `AI: ${action} this bar`,
+                  keywords: 'claude rewrite measure notes',
+                  run: () => ai.bar(action, aiBar),
+                }))
+              : []),
+          ]),
+
     { id: 'loop', title: loop ? 'Turn loop off' : 'Turn loop on', keywords: 'toggle repeat song', run: () => setLoop(!loop) },
     {
       id: 'loop-bars',
@@ -1086,6 +1111,7 @@ export default function App() {
               loopRange={loopOn ? { from: rangeFrom, to: rangeTo } : null}
               onLoopRange={setLoopRange}
               onAudition={audition}
+              ai={ai.available ? { busy: !!ai.busy, run: ai.bar, onTarget: setAiBar } : undefined}
             />
           </TabsContent>
           <TabsContent
@@ -1124,11 +1150,21 @@ export default function App() {
           </TabsContent>
 
         {/* Compile errors, warnings and the last action's status, only when there is one. */}
-        {(diagnostics.length > 0 || status) && (
+        {(diagnostics.length > 0 || status || ai.busy) && (
           <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex flex-col items-start gap-1.5">
-            <DiagnosticsStatus diagnostics={diagnostics} onReveal={revealDiagnostic} />
+            <DiagnosticsStatus
+              diagnostics={diagnostics}
+              onReveal={revealDiagnostic}
+              errorAction={ai.available && <FixButton busy={!!ai.busy} onClick={ai.fix} />}
+            />
+            {ai.busy && <AiWaiting onCancel={ai.cancel} />}
             {status && (
-              <span className="pointer-events-auto max-w-full truncate rounded-md border border-border bg-card px-2.5 py-1 text-xs text-muted-foreground">
+              <span
+                className={cn(
+                  'pointer-events-auto max-w-full rounded-md border border-border bg-card px-2.5 py-1 text-xs text-muted-foreground',
+                  status.startsWith('AI') ? 'line-clamp-3' : 'truncate',
+                )}
+              >
                 {status}
               </span>
             )}
@@ -1264,6 +1300,7 @@ export default function App() {
       }}
     />
       <CommandPalette commands={commands} />
+      <AiConsent open={ai.asking} onAnswer={ai.answerConsent} />
     </TooltipProvider>
   );
 }

@@ -627,6 +627,8 @@ The **Editor** tab shows the whole song as a timeline, and every control in it w
 
 **Ctrl/⌘+K** opens a palette that searches every studio action and example score.
 
+Two AI features work when the site is configured for them. **Fix with AI**, next to a compile error, repairs the score; the **AI** menu in the Notes panel can **Vary**, **Simplify** or **Ornament** the bar it shows. Both send your score to Claude (Anthropic) through a proxy (`packages/ai-proxy`), load Google reCAPTCHA to keep bots out, ask your consent the first time, and change the text only if the result compiles, as one undo step. Escape cancels a request. A site built without `VITE_AI_URL` shows none of this.
+
 Two studio behaviors worth knowing:
 
 - **Live editing (hot-swap)**: edit the score *while it plays* — any change that compiles splices into the running transport at an upcoming bar boundary, Sonic-Pi-style, with no Stop→Play. The status bar reports the bar the update landed on; held MIDI notes from the old take are released on the barline.

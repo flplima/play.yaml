@@ -5,10 +5,13 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
-import { ChevronLeft, ChevronRight, Code2, Play } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Code2, LoaderCircle, Play, Sparkles } from 'lucide-react';
 import { applyEdits, compileDoc, midiToName, parseYamlWithSource } from '@play.yaml/core';
 import type { CompiledSong, TextEdit, TimelineEvent } from '@play.yaml/core';
 import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import type { BarAction } from '../../ai-proxy/src/contract';
+import type { BarTarget } from './useAi';
 import { cn } from '@/lib/utils';
 import type { TrackPath } from './VisualEditor';
 import { buildNoteSpans } from './noteSpans';
@@ -23,6 +26,14 @@ import {
 } from './noteEdit';
 import type { BarLeaf } from './noteEdit';
 
+/** What the panel needs to offer AI on its bar. */
+export interface NoteAi {
+  busy: boolean;
+  run: (action: BarAction, target: BarTarget) => void;
+  /** The bar the panel shows, for the command palette; null when there is none. */
+  onTarget: (target: BarTarget | null) => void;
+}
+
 export interface NoteEditorProps {
   text: string;
   song: CompiledSong | null;
@@ -36,6 +47,7 @@ export interface NoteEditorProps {
   setStatus: (message: string | null) => void;
   /** Play one track alone between two beats (the bar's Play button). */
   onAudition?: (track: TrackPath, fromBeat: number, toBeat: number) => void;
+  ai?: NoteAi;
 }
 
 const samePath = (a: TrackPath | null, b: TrackPath | null) =>
@@ -179,6 +191,21 @@ export default function NoteEditor(props: NoteEditorProps) {
   const barBeats = bar?.beats ?? beats;
   const pct = (beat: number) => `${(beat / barBeats) * 100}%`;
 
+  const { ai } = props;
+  const target: BarTarget | null = bar && track ? { track: key ?? '', bar: barIndex + 1, from: bar.from, to: bar.to, measure } : null;
+  const onTarget = ai?.onTarget;
+  useEffect(() => {
+    onTarget?.(target);
+    return () => onTarget?.(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [!!onTarget, target?.track, target?.bar, target?.from, target?.to, target?.measure]);
+  // The AI button is disabled while it waits and so drops focus: give it to the notes, where Ctrl+Z works.
+  const wasBusy = useRef(false);
+  useEffect(() => {
+    if (wasBusy.current && !ai?.busy && document.activeElement === document.body) area.current?.focus({ preventScroll: true });
+    wasBusy.current = !!ai?.busy;
+  }, [ai?.busy]);
+
   /** Write a new measure string, if it still compiles. */
   const apply = (next: string | null, done: string, failed: string) => {
     if (!bar) return;
@@ -313,6 +340,25 @@ export default function NoteEditor(props: NoteEditorProps) {
           </Button>
         )}
         <div className="ml-auto flex flex-wrap items-center gap-1">
+          {ai && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" size="sm" className="h-8 gap-1 px-2 text-xs" title="Let AI rewrite this bar"
+                  disabled={ai.busy || !target || !song}>
+                  {ai.busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  AI
+                  <ChevronDown className="h-3.5 w-3.5 opacity-50" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {([['vary', 'Vary'], ['simplify', 'Simplify'], ['ornament', 'Ornament']] as const).map(([action, label]) => (
+                  <DropdownMenuItem key={action} onSelect={() => target && ai.run(action, target)}>
+                    {label}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
           <ActionButton label="Down an octave" text="−8va" disabled={!selected?.editable} onClick={() => transpose(sel!, -12)} />
           <ActionButton label="Down a semitone" text="↓" disabled={!selected?.editable} onClick={() => transpose(sel!, -1)} />
           <ActionButton label="Up a semitone" text="↑" disabled={!selected?.editable} onClick={() => transpose(sel!, 1)} />

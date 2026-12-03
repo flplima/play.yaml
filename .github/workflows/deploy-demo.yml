@@ -10,11 +10,18 @@ on:
     paths:
       - 'packages/web/**'
       - 'packages/core/**'
+      - 'packages/ai-proxy/src/contract.ts'
       - 'examples/**'
       - 'songs/**/*.play.yaml'
       - 'package-lock.json'
       - '.github/workflows/deploy-demo.yml'
   workflow_dispatch:
+
+# The studio's AI features: the proxy's URL and the reCAPTCHA Enterprise site
+# key, both public. While they hold the placeholder, the studio hides AI.
+env:
+  VITE_AI_URL: REPLACE_AFTER_SETUP
+  VITE_RECAPTCHA_KEY: REPLACE_AFTER_SETUP
 
 permissions:
   contents: read
@@ -50,6 +57,13 @@ jobs:
 
       - name: Fail if the build produced no page
         run: test -s packages/web/dist/index.html
+
+      - name: Fail if an API key got into the build
+        run: |
+          if grep -rIl 'sk-ant' packages/web/dist; then
+            echo 'an Anthropic API key is in the build' >&2
+            exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { CircleX, TriangleAlert } from 'lucide-react';
 import type { Diagnostic } from '@play.yaml/core';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -7,6 +8,8 @@ interface Props {
   diagnostics: Diagnostic[];
   /** Move the editor to the diagnostic's range (only called when it has one). */
   onReveal: (d: Diagnostic) => void;
+  /** Shown beside a compile error (the AI's fix button). */
+  errorAction?: ReactNode;
 }
 
 /**
@@ -14,7 +17,7 @@ interface Props {
  * a range is a button that selects its text in the editor; with several
  * warnings, "+N more" opens a list with one button each.
  */
-export default function DiagnosticsStatus({ diagnostics, onReveal }: Props) {
+export default function DiagnosticsStatus({ diagnostics, onReveal, errorAction }: Props) {
   const error = diagnostics.find((d) => d.severity === 'error');
   const warnings = diagnostics.filter((d) => d.severity === 'warning');
 
@@ -34,10 +37,13 @@ export default function DiagnosticsStatus({ diagnostics, onReveal }: Props) {
 
   if (error) {
     return (
-      <Alert variant="destructive" className="pointer-events-auto max-h-32 w-auto max-w-full overflow-auto py-2 text-xs">
-        <CircleX />
-        <AlertDescription className="text-xs text-destructive">{message(error, 'text-destructive')}</AlertDescription>
-      </Alert>
+      <div className="flex max-w-full items-end gap-1.5">
+        <Alert variant="destructive" className="pointer-events-auto max-h-32 w-auto min-w-0 overflow-auto py-2 text-xs">
+          <CircleX />
+          <AlertDescription className="text-xs text-destructive">{message(error, 'text-destructive')}</AlertDescription>
+        </Alert>
+        {errorAction}
+      </div>
     );
   }
   if (!warnings.length) return null;

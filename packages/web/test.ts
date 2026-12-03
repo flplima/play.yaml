@@ -22,6 +22,7 @@ import {
   barBlocks, barLeaves, fillRest, joinLeaf, measureEdit, namesOctave, restLeaf, spellNote, splitLeaf, transposeLeaf,
   writtenMidi,
 } from './src/noteEdit';
+import { barEdit, budgetSuffix, ifCompiles, lineEdits, scoreErrors } from './src/aiEdits';
 
 let passed = 0;
 function check(name: string, fn: () => void): void {
@@ -472,6 +473,40 @@ check('knobs and faders know what they can turn', () => {
   assert.ok(of('b', 'humanize').locked, 'a mapping is not one number');
   assert.strictEqual(of('a', 'humanize').value, undefined);
 });
+// ---- aiEdits: the AI proxy's answers as text edits ----
+
+check('AI line edits replace and remove whole lines, and refuse bad ranges', () => {
+  const text = 'a\nb\nc\nd';
+  const run = (edits: { fromLine: number; toLine: number; text: string }[]) => {
+    const out = lineEdits(text, edits);
+    return out && applyEdits(text, out);
+  };
+  assert.strictEqual(run([{ fromLine: 2, toLine: 3, text: 'B\nC\nC2' }]), 'a\nB\nC\nC2\nd');
+  assert.strictEqual(run([{ fromLine: 4, toLine: 4, text: 'D' }, { fromLine: 1, toLine: 1, text: 'A' }]), 'A\nb\nc\nD');
+  assert.strictEqual(run([{ fromLine: 2, toLine: 2, text: '' }]), 'a\nc\nd');
+  assert.strictEqual(run([{ fromLine: 4, toLine: 4, text: '' }]), 'a\nb\nc');
+  assert.strictEqual(run([{ fromLine: 5, toLine: 5, text: 'x' }]), null);
+  assert.strictEqual(run([{ fromLine: 0, toLine: 1, text: 'x' }]), null);
+  assert.strictEqual(run([{ fromLine: 3, toLine: 2, text: 'x' }]), null);
+  assert.strictEqual(run([{ fromLine: 1, toLine: 2, text: 'x' }, { fromLine: 2, toLine: 3, text: 'y' }]), null);
+});
+
+check('an AI answer is applied only if it is one measure string and the score compiles', () => {
+  const text = 'tracks:\n  m:\n    play:\n      - "c d"\n';
+  const from = text.indexOf('c d');
+  assert.deepStrictEqual(barEdit(text, from, from + 3, 'e f'), { from, to: from + 3, insert: 'e f' });
+  assert.strictEqual(barEdit(text, from, from + 3, 'e"\ntempo: 3'), null);
+  assert.strictEqual(barEdit(text, from, from + 3, 'c '.repeat(200)), null);
+  assert.ok(ifCompiles(text, [{ from, to: from + 3, insert: 'e f' }], true));
+  // An unreadable token is only a warning: fine for a fix, not for a bar.
+  const silent = [{ from, to: from + 3, insert: 'c [d' }];
+  assert.ok(ifCompiles(text, silent));
+  assert.strictEqual(ifCompiles(text, silent, true), null);
+  assert.strictEqual(ifCompiles(text, [{ from: 0, to: 7, insert: 'tracks: [' }]), null);
+  assert.deepStrictEqual(scoreErrors('a\nb', [{ severity: 'warning', message: 'w' }, { severity: 'error', message: 'e' }]), [{ line: 1, message: 'e' }]);
+  assert.deepStrictEqual([budgetSuffix(0.5), budgetSuffix(0.2)], ['', ' · AI today: 20% left']);
+});
+
 // ---- noteEdit: one bar of one track, edited token by token ----
 
 {
