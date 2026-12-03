@@ -44,6 +44,19 @@ export interface PlaybackHandle extends RunHandle {
   setLoopBars: (range: BarRange | null) => void;
   /** Preview speed: 1 is the written tempo. Never touches the score or an export. */
   setSpeed: (speed: number) => void;
+  /** Silence these tracks, by name, for the preview. Same as `setMutedTracks`. */
+  setMuted: (names: ReadonlySet<string>) => void;
+}
+
+/**
+ * Tracks the preview keeps silent, by name. Never part of the score or an
+ * export. Module state, so it holds over hot-swaps, restarts and a fresh Play.
+ */
+let mutedTracks: ReadonlySet<string> = new Set();
+
+/** Silence these tracks' notes from the next one on. An empty set unmutes all. */
+export function setMutedTracks(names: ReadonlySet<string>): void {
+  mutedTracks = new Set(names);
 }
 
 export interface BarRange {
@@ -366,6 +379,7 @@ async function startRun(
             if (note.time < from || note.time >= to) continue;
             register(gen, transport.schedule((time) => {
               sendAt(time, () => {
+                if (mutedTracks.has(track.name)) return;
                 // Track the score's dynamics with expression, so velocity means
                 // something on instruments that ignore it. Only resend on change.
                 if (expressionByChannel.get(chKey) !== note.velocity) {
@@ -416,6 +430,7 @@ async function startRun(
             register(gen, transport.schedule((time) => {
               // One bad voice must never break the transport's callback batch —
               // an uncaught throw here silences every event after it in the tick.
+              if (mutedTracks.has(track.name)) return;
               try {
                 voice.play(note, time, seconds(note.time, note.time + note.duration));
               } catch (err) {
@@ -812,5 +827,6 @@ export async function playSong(
       speed = next;
       if (!paused && !ended) restart(here());
     },
+    setMuted: setMutedTracks,
   };
 }
