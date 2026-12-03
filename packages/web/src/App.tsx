@@ -3,6 +3,7 @@ import CodeMirror from '@uiw/react-codemirror';
 import { linter, lintGutter } from '@codemirror/lint';
 import { yaml } from '@codemirror/lang-yaml';
 import type { EditorView } from '@codemirror/view';
+import { redo, undo } from '@codemirror/commands';
 import { compileDoc, errorDiagnostic, CompiledSong, encodeMidi } from '@play.yaml/core';
 import type { Diagnostic, TextEdit } from '@play.yaml/core';
 import {
@@ -857,6 +858,10 @@ export default function App() {
               visible={mainTab === 'editor'}
               playback={playback}
               onEdit={applyEdits}
+              onUndo={(redoIt) => {
+                const view = editorView.current;
+                if (view) (redoIt ? redo : undo)(view);
+              }}
               onSeek={seekTo}
               onReveal={revealText}
               setStatus={setStatus}
