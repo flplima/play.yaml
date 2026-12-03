@@ -13,7 +13,8 @@
     "logs": "pm2 logs play-yaml-web --nostream --lines 100",
     "logs:follow": "pm2 logs play-yaml-web",
     "test": "tsc --noEmit && tsx test.ts",
-    "serve": "tsx server.ts"
+    "serve": "tsx server.ts",
+    "e2e": "playwright test"
   },
   "dependencies": {
     "@breezystack/lamejs": "^1.2.7",
@@ -52,6 +53,7 @@
     "tone": "^15.1.22"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^20.0.0",
     "@types/react": "^18.3.0",
