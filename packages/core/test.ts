@@ -11,7 +11,7 @@ import { parseSet } from './src/set';
 import { noteToMidi, measureToBeats } from './src/theory';
 import { divideByWeight, peelSuffix, tokenSpans, tokenWeight, isRestToken } from './src/tokens';
 import { isDirectiveString } from './src/set';
-import { bjorklund, expandArp, expandSpread, expandWalk, hash01 } from './src/generate';
+import { ARP_MODES, GENERATOR_PARAMS, bjorklund, expandArp, expandSpread, expandWalk, hash01 } from './src/generate';
 import { encodeMidi } from './src/exporter';
 import { decodeMidi, compareMidi } from './src/fidelity';
 import { alignPerformance, songAlignInput, barAt, AlignInput } from './src/align';
@@ -22,7 +22,7 @@ import { EditError, TextEdit, applyEdits, getValueRange, pathAt, removeKey, setV
 import { sectionSpans } from './src/sectionMap';
 import { tempoSegments, beatsToSeconds, secondsToBeats, TempoSegment } from './src/time';
 import { panicMessages } from './src/midiPanic';
-import { DEFAULT_CONTROLS, DEFAULT_GATE, PRESET_PROGRAMS, controlValue, presetProgram } from './src/vocabulary';
+import { DEFAULT_CONTROLS, DEFAULT_GATE, KITS, PRESET_PROGRAMS, controlValue, presetProgram } from './src/vocabulary';
 import { VPO_ALIASES, VPO_INSTRUMENTS } from './src/vpoCatalogue';
 import { SYNTH_PRESETS } from './src/synth';
 import { NotationEvent, Score, handOf, keyFromScale, scoreFromDoc, scoreNotes } from './src/notation';
@@ -3276,6 +3276,12 @@ check('sectionSpans agrees with every bundled score that has sections', () => {
     for (let i = 1; i < spans.length; i++) assert.strictEqual(spans[i].startBar, spans[i - 1].startBar + spans[i - 1].bars, file);
   }
   assert.ok(seen >= 5, `only ${seen} scores with sections`);
+});
+
+check('the lists an editor suggests from are ones the compiler takes', () => {
+  for (const kit of KITS) assert.strictEqual(compileDoc({ kit, play: 'bd' } as SongDoc).tracks[0].kit, kit);
+  for (const mode of ARP_MODES) expandArp({ chord: 'Dm7', mode });
+  assert.deepStrictEqual(Object.keys(GENERATOR_PARAMS), ['spread', 'arp', 'walk']);
 });
 
 if (failed.length > 0) {

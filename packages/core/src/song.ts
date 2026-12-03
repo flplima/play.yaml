@@ -791,7 +791,7 @@ function placeToken(token: string, start: number, span: number, ctx: EmitCtx, bo
 
 const REPEAT_KEY = /^(\d+)x$/;
 
-const GENERATOR_KEYS = ['spread', 'arp', 'walk'] as const;
+export const GENERATOR_KEYS = ['spread', 'arp', 'walk'] as const;
 
 /** Expansion state shared across the items of one play list. */
 interface GenState {
@@ -1482,9 +1482,9 @@ function directivePatch(item: PlayDirective): SetPatch {
 // ---------------------------------------------------------------------------
 
 /** Keys of a section mapping that are NOT instrument tracks. */
-const SECTION_KEYS = new Set(['loop', 'wait']);
+export const SECTION_KEYS = new Set(['loop', 'wait']);
 
-const SECTION_TRACK_KEYS = new Set(['wait', 'set', 'play', ...DIRECTIVE_PROPS]);
+export const SECTION_TRACK_KEYS = new Set(['wait', 'set', 'play', ...DIRECTIVE_PROPS]);
 
 /** Bars a play list spans (numbered keys included). */
 function measureSpan(play: PlayInput | undefined, trace?: Trace): number {
@@ -1684,9 +1684,9 @@ const _everyPropInherits: Exclude<keyof TrackProps, (typeof INHERITED)[number]> 
 void _everyPropInherits;
 
 /** Keys a track may hold besides the inherited props. */
-const TRACK_KEYS = new Set<string>([...INHERITED, 'title', 'wait', 'lyrics', 'set', 'play', 'tracks']);
+export const TRACK_KEYS = new Set<string>([...INHERITED, 'title', 'wait', 'lyrics', 'set', 'play', 'tracks']);
 /** Keys only the root may hold: the printed header and the song form. */
-const ROOT_KEYS = new Set<string>(['composer', 'key', 'tempo text', 'metronome marks', 'sections']);
+export const ROOT_KEYS = new Set<string>(['composer', 'key', 'tempo text', 'metronome marks', 'sections']);
 
 /** Edit distance, for "did you mean" hints on misspelled keys. */
 function editDistance(a: string, b: string): number {

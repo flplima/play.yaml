@@ -10,6 +10,8 @@
 export const DRUM_CHANNEL = 10;
 /** The kit that is synthesized rather than sampled from the orchestra. */
 export const SYNTH_KIT = '808';
+/** The kits a `kit:` track is documented to name: two sampled, one synthesized. */
+export const KITS = ['acoustic', 'percussion', SYNTH_KIT] as const;
 /**
  * The controllers the built-in instruments (bus.ts, vpo.ts) listen on.
  *
