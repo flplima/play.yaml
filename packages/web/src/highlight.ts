@@ -14,6 +14,8 @@ export interface PlayingRange {
   /** When a 'note' starts and ends, for its fill. */
   startBeat?: number;
   endBeat?: number;
+  /** Its track's colour, as on the piano roll and the timeline. Aqua when unset. */
+  color?: string;
 }
 
 export const setPlayingNotes = StateEffect.define<PlayingRange[]>();
@@ -22,10 +24,20 @@ const dropLeaving = StateEffect.define<null>();
 /** How long a note that just ended keeps its mark, to fade out (ms). Matches note-out in index.css. */
 const LEAVE_MS = 140;
 
-const marks = {
-  beat: Decoration.mark({ class: 'cm-playing-note' }),
-  beatLeaving: Decoration.mark({ class: 'cm-playing-note cm-note-leaving' }),
-};
+/** One mark per class and colour, made once. */
+const markCache = new Map<string, Decoration>();
+function beatMark(leaving: boolean, color: string | undefined): Decoration {
+  const key = `${leaving}|${color ?? ''}`;
+  let mark = markCache.get(key);
+  if (!mark) {
+    mark = Decoration.mark({
+      class: leaving ? 'cm-playing-note cm-note-leaving' : 'cm-playing-note',
+      attributes: color ? { style: `--mark: ${color}` } : undefined,
+    });
+    markCache.set(key, mark);
+  }
+  return mark;
+}
 
 interface Leaving extends PlayingRange {
   since: number;
@@ -37,13 +49,14 @@ interface PlayState {
   decorations: DecorationSet;
 }
 
-const same = (a: PlayingRange, b: PlayingRange) => a.from === b.from && a.to === b.to && a.kind === b.kind;
+const same = (a: PlayingRange, b: PlayingRange) =>
+  a.from === b.from && a.to === b.to && a.kind === b.kind && a.color === b.color;
 
 /** The groups are marks; the notes are drawn by `holdLayer`. */
 function build(active: PlayingRange[], leaving: Leaving[]): PlayState {
   const ranges = [
-    ...active.filter((r) => r.kind === 'beat').map((r) => ({ r, mark: marks.beat })),
-    ...leaving.filter((r) => r.kind === 'beat').map((r) => ({ r, mark: marks.beatLeaving })),
+    ...active.filter((r) => r.kind === 'beat').map((r) => ({ r, mark: beatMark(false, r.color) })),
+    ...leaving.filter((r) => r.kind === 'beat').map((r) => ({ r, mark: beatMark(true, r.color) })),
   ];
   ranges.sort((a, b) => a.r.from - b.r.from || a.r.to - b.r.to);
   return {
@@ -139,6 +152,7 @@ class HoldMarker implements LayerMarker {
     readonly startBeat: number,
     readonly endBeat: number,
     readonly leaving: boolean,
+    readonly color: string | undefined,
   ) {}
 
   draw(): HTMLElement {
@@ -163,6 +177,8 @@ class HoldMarker implements LayerMarker {
     el.style.height = `${Math.max(0, this.height - 4)}px`;
     el.dataset.start = String(this.startBeat);
     el.dataset.end = String(this.endBeat);
+    if (this.color) el.style.setProperty('--mark', this.color);
+    else el.style.removeProperty('--mark');
     const p = this.leaving ? 1 : progress(this.startBeat, this.endBeat, playheads.get(this.view));
     el.style.setProperty('--p', String(p));
   }
@@ -176,7 +192,8 @@ class HoldMarker implements LayerMarker {
       other.height === this.height &&
       other.startBeat === this.startBeat &&
       other.endBeat === this.endBeat &&
-      other.leaving === this.leaving
+      other.leaving === this.leaving &&
+      other.color === this.color
     );
   }
 }
@@ -196,7 +213,7 @@ const holdLayer = layer({
       if (r.kind !== 'note') return;
       for (const rect of RectangleMarker.forRange(view, '', EditorSelection.range(r.from, r.to))) {
         if (rect.width == null) continue;
-        out.push(new HoldMarker(view, rect.left, rect.top, rect.width, rect.height, r.startBeat ?? 0, r.endBeat ?? 0, isLeaving));
+        out.push(new HoldMarker(view, rect.left, rect.top, rect.width, rect.height, r.startBeat ?? 0, r.endBeat ?? 0, isLeaving, r.color));
       }
     };
     for (const r of active) add(r, false);
@@ -216,22 +233,22 @@ export function setPlayhead(view: EditorView, beat: number): void {
   }
 }
 
-// The colours of the sounding notes, gruvbox aqua: yellow is the UI accent, so
-// the marks stay off it. A note's bar is a pale track with a stronger fill up
+// The colours of the sounding notes: the track's colour when the caller knows
+// it (`--mark` set inline), else gruvbox aqua, since yellow is the UI accent. A note's bar is a pale track with a stronger fill up
 // to `--p`. The fade in and out is index.css (note-in, note-out, hold-in,
 // hold-out), keyed on these classes.
 const playingNoteTheme = EditorView.baseTheme({
   '.cm-playing-note': {
     '--mark': 'var(--gb-aqua)',
-    backgroundColor: 'color-mix(in srgb, var(--gb-aqua) 22%, transparent)',
-    outline: '1px solid color-mix(in srgb, var(--gb-aqua) 45%, transparent)',
+    backgroundColor: 'color-mix(in srgb, var(--mark) 22%, transparent)',
+    outline: '1px solid color-mix(in srgb, var(--mark) 45%, transparent)',
     borderRadius: '3px',
   },
   '.cm-holdLayer > .cm-hold': {
     '--mark': 'var(--gb-aqua)',
     background:
-      'linear-gradient(to right, color-mix(in srgb, var(--gb-aqua) 55%, transparent) calc(var(--p, 0) * 100%), color-mix(in srgb, var(--gb-aqua) 16%, transparent) 0)',
-    outline: '1px solid color-mix(in srgb, var(--gb-aqua) 75%, transparent)',
+      'linear-gradient(to right, color-mix(in srgb, var(--mark) 55%, transparent) calc(var(--p, 0) * 100%), color-mix(in srgb, var(--mark) 16%, transparent) 0)',
+    outline: '1px solid color-mix(in srgb, var(--mark) 75%, transparent)',
     borderRadius: '3px',
   },
 });
