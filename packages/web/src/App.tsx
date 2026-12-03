@@ -4,7 +4,7 @@ import { linter, lintGutter } from '@codemirror/lint';
 import { yaml } from '@codemirror/lang-yaml';
 import type { EditorView } from '@codemirror/view';
 import { compileDoc, errorDiagnostic, CompiledSong, encodeMidi } from '@play.yaml/core';
-import type { Diagnostic } from '@play.yaml/core';
+import type { Diagnostic, TextEdit } from '@play.yaml/core';
 import {
   ChevronDown,
   Download,
@@ -53,6 +53,7 @@ import DiagnosticsStatus from './DiagnosticsStatus';
 import { playingNoteExtension, setPlayhead, setPlayingNotes } from './highlight';
 import { PageTurner } from './pageTurn';
 import FollowButton from './FollowButton';
+import VisualEditor from './VisualEditor';
 import { leadTrack } from './chords';
 import { gruvboxEditorTheme } from './editorTheme';
 import { useMidi } from './useMidi';
@@ -161,7 +162,7 @@ export default function App() {
   // Where Play starts: set by a click while stopped.
   const startBeat = useRef(0);
   const [showPanel, setShowPanel] = useState(true);
-  const [mainTab, setMainTab] = useState<MainTab>('editor');
+  const [mainTab, setMainTab] = useState<MainTab>('code');
   // A phone gets one column: bars top and bottom, and the panels as sheets.
   const phone = usePhone();
   useVisualViewport(phone);
@@ -172,7 +173,7 @@ export default function App() {
   });
   // While the editor has focus on a phone, the symbol row stands in for the player and the tabs.
   const [editorFocused, setEditorFocused] = useState(false);
-  const typing = phone && editorFocused && mainTab === 'editor';
+  const typing = phone && editorFocused && mainTab === 'code';
   const fileInput = useRef<HTMLInputElement>(null);
   const [currentBeat, setCurrentBeat] = useState(0);
   // The player polls this ref every beat, so toggling works mid-playback.
@@ -211,9 +212,9 @@ export default function App() {
     if (editorView.current) showDiagnostics(editorView.current, diagnostics);
   }, [diagnostics]);
 
-  /** Select a range of the text, on the Editor tab. */
+  /** Select a range of the text, on the Code tab. */
   const revealText = (from: number, to: number) => {
-    setMainTab('editor');
+    setMainTab('code');
     // The tab is hidden until React has shown it: scrolling a hidden editor measures nothing.
     window.setTimeout(() => {
       if (editorView.current) revealRange(editorView.current, from, to, !phone);
@@ -268,6 +269,20 @@ export default function App() {
     clearShareHash(); // an edited score no longer matches the link in the address bar
     // Re-anchor highlights to the edited text so they stay accurate mid-playback.
     if (playback.current) noteSpans.current = buildNoteSpans(value);
+  };
+
+  /**
+   * The Editor tab's way to change the score: through the Code tab's editor,
+   * so a visual edit is one entry in the same undo history and runs the same
+   * path as typing (handleEdit, hot-swap).
+   */
+  const applyEdits = (edits: readonly TextEdit[]) => {
+    const view = editorView.current;
+    if (!view || edits.length === 0) return;
+    view.dispatch({
+      changes: edits.map((e) => ({ from: e.from, to: e.to, insert: e.insert })),
+      userEvent: 'input.visual',
+    });
   };
 
   // Hot-swap: while playing, an edit that compiles cleanly splices into the
@@ -822,7 +837,7 @@ export default function App() {
             aria-label="Main view"
             className="h-auto w-full shrink-0 justify-start gap-0 rounded-none border-b border-border bg-card p-0"
           >
-            {([['editor', 'Editor'], ['roll', 'Piano roll'], ['score', 'Score'], ['harmony', 'Harmony']] as const).map(([id, label]) => (
+            {([['editor', 'Editor'], ['code', 'Code'], ['roll', 'Piano roll'], ['score', 'Score'], ['harmony', 'Harmony']] as const).map(([id, label]) => (
               <TabsTrigger
                 key={id}
                 value={id}
@@ -833,8 +848,22 @@ export default function App() {
             ))}
           </TabsList>
           )}
+          <TabsContent value="editor" forceMount className="min-h-0 data-[state=inactive]:hidden">
+            <VisualEditor
+              text={text}
+              song={song}
+              currentBeat={currentBeat}
+              playing={playing}
+              visible={mainTab === 'editor'}
+              playback={playback}
+              onEdit={applyEdits}
+              onSeek={seekTo}
+              onReveal={revealText}
+              setStatus={setStatus}
+            />
+          </TabsContent>
           <TabsContent
-            value="editor"
+            value="code"
             forceMount
             // 13 px on a phone, as in the prototype: a bar's line still runs off the right, and scrolls.
             className={cn('relative min-h-0 overflow-hidden data-[state=inactive]:hidden', phone && '[&_.cm-scroller]:text-[13px]')}

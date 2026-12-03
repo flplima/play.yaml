@@ -61,7 +61,7 @@ export class PageTurner {
     if (!this.following) return;
     const sd = this.view.scrollDOM;
     const h = sd.clientHeight;
-    if (!h) return; // the Editor tab is hidden
+    if (!h) return; // the Code tab is hidden
     if (this.anim) {
       const k = Math.min(1, (now - this.anim.t0) / TURN_MS);
       sd.scrollTop = this.anim.from + (this.anim.to - this.anim.from) * easeInOut(k);

@@ -2,7 +2,7 @@
  * PhoneBars.tsx: the studio's frame on a phone.
  *
  * One row on top (the score, Share, GitHub, More), and two at the bottom, in
- * thumb reach: the player (Play, where the song is, Loop, Sound) over the four
+ * thumb reach: the player (Play, where the song is, Loop, Sound) over the five
  * tabs. While you type, both bottom rows give way to a row of the symbols the
  * format needs and the iOS keyboard hides two layers deep.
  */
@@ -10,12 +10,12 @@ import type { ComponentType, ReactNode } from 'react';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
 import type { EditorView } from '@codemirror/view';
 import type { CompiledSong } from '@play.yaml/core';
-import { ChevronDown, Code, Ellipsis, KeyboardMusic, Link2, Music, Pause, Play, Repeat, SlidersHorizontal, Square } from 'lucide-react';
+import { ChevronDown, Code, Ellipsis, GanttChart, KeyboardMusic, Link2, Music, Pause, Play, Repeat, SlidersHorizontal, Square } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { calculateRealTempo } from './liveState';
 import { GithubMark, HarmonyIcon } from './icons';
 
-export type MainTab = 'editor' | 'roll' | 'score' | 'harmony';
+export type MainTab = 'editor' | 'code' | 'roll' | 'score' | 'harmony';
 
 const iconButton =
   'flex size-11 shrink-0 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 [&_svg]:size-5';
@@ -188,18 +188,19 @@ export function PlayerBar({ song, playing, currentBeat, onPlay, onStop, paused, 
 }
 
 const TABS: [MainTab, string, ComponentType<{ className?: string }>][] = [
-  ['editor', 'Code', Code],
+  ['editor', 'Editor', GanttChart],
+  ['code', 'Code', Code],
   ['roll', 'Roll', KeyboardMusic],
   ['score', 'Score', Music],
   ['harmony', 'Harmony', HarmonyIcon],
 ];
 
-/** The four views as a bottom tab bar. It is the same Radix tab list as the desktop's, so it must sit inside <Tabs>. */
+/** The five views as a bottom tab bar. It is the same Radix tab list as the desktop's, so it must sit inside <Tabs>. */
 export function PhoneTabBar() {
   return (
     <TabsPrimitive.List
       aria-label="Views"
-      className="grid shrink-0 grid-cols-4 border-t border-secondary bg-card pb-[env(safe-area-inset-bottom)]"
+      className="grid shrink-0 grid-cols-5 border-t border-secondary bg-card pb-[env(safe-area-inset-bottom)]"
     >
       {TABS.map(([id, label, Icon]) => (
         <TabsPrimitive.Trigger
