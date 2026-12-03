@@ -1,0 +1,145 @@
+name: deploy ai proxy
+
+# The studio's AI proxy on Cloud Run, plus the budget guard that closes it to
+# the public when the project's billing budget is spent. Keyless: GitHub's
+# OIDC token is exchanged through Workload Identity Federation.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/ai-proxy/**'
+      - 'packages/core/src/**'
+      - 'docs/reference.md'
+      - '.github/workflows/deploy-ai.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-ai
+  cancel-in-progress: false
+
+# Not secrets: ids of the Google Cloud setup. Until they are filled in, the
+# deploy job is skipped and the run ends green with a notice.
+env:
+  PROJECT: REPLACE_AFTER_SETUP
+  REGION: REPLACE_AFTER_SETUP
+  WIF_PROVIDER: REPLACE_AFTER_SETUP
+  DEPLOY_SA: REPLACE_AFTER_SETUP
+  RUNTIME_SA: REPLACE_AFTER_SETUP
+  GUARD_SA: REPLACE_AFTER_SETUP
+  RECAPTCHA_KEY: REPLACE_AFTER_SETUP
+
+jobs:
+  setup:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: Stop here while the Google Cloud ids are placeholders
+        id: check
+        run: |
+          missing=""
+          for name in PROJECT REGION WIF_PROVIDER DEPLOY_SA RUNTIME_SA GUARD_SA RECAPTCHA_KEY; do
+            if [ "${!name}" = "REPLACE_AFTER_SETUP" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::notice::AI proxy not deployed: fill in$missing in deploy-ai.yml's env after the Google Cloud setup."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: setup
+    if: needs.setup.outputs.ready == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and test the proxy
+        run: |
+          npm run build -w @play.yaml/ai-proxy
+          npm test -w @play.yaml/ai-proxy
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Point gcloud at the project
+        run: echo "CLOUDSDK_CORE_PROJECT=$PROJECT" >> "$GITHUB_ENV"
+
+      - name: Build and push the image
+        id: image
+        run: |
+          image="$REGION-docker.pkg.dev/$PROJECT/ai/proxy:$GITHUB_SHA"
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build -t "$image" packages/ai-proxy
+          docker push "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy the proxy
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          gcloud run deploy ai-proxy \
+            --image "$IMAGE" \
+            --region "$REGION" \
+            --service-account "$RUNTIME_SA" \
+            --allow-unauthenticated \
+            --min-instances 0 \
+            --max-instances 2 \
+            --concurrency 20 \
+            --cpu 1 \
+            --memory 512Mi \
+            --timeout 60 \
+            --set-secrets ANTHROPIC_API_KEY=anthropic-api-key:latest \
+            --set-env-vars "GCP_PROJECT=$PROJECT,REGION=$REGION,RECAPTCHA_KEY=$RECAPTCHA_KEY,ALLOWED_ORIGINS=https://flplima.github.io,DAILY_BUDGET_USD=0.33" \
+            --quiet
+
+      - name: Deploy the budget guard
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          gcloud run deploy budget-guard \
+            --image "$IMAGE" \
+            --region "$REGION" \
+            --service-account "$GUARD_SA" \
+            --no-allow-unauthenticated \
+            --min-instances 0 \
+            --max-instances 1 \
+            --set-env-vars "ROLE=guard,GCP_PROJECT=$PROJECT,REGION=$REGION" \
+            --quiet
+          gcloud run services add-iam-policy-binding budget-guard \
+            --region "$REGION" \
+            --member "serviceAccount:$GUARD_SA" \
+            --role roles/run.invoker \
+            --quiet
+
+      - name: Subscribe the guard to the budget alerts
+        run: |
+          if gcloud pubsub subscriptions describe budget-guard > /dev/null 2>&1; then
+            echo "Subscription budget-guard already exists."
+          else
+            url="$(gcloud run services describe budget-guard --region "$REGION" --format 'value(status.url)')"
+            gcloud pubsub subscriptions create budget-guard \
+              --topic budget-alerts \
+              --push-endpoint "$url" \
+              --push-auth-service-account "$GUARD_SA"
+          fi
