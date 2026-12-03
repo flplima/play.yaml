@@ -1674,7 +1674,7 @@ export function expandSections(
 // ---------------------------------------------------------------------------
 
 /** Every TrackProps key: a child track inherits all of them. */
-const INHERITED = [
+export const INHERITED = [
   'tempo', 'measure', 'preset', 'scale', 'octave', 'transpose', 'channel', 'program', 'velocity',
   'gate', 'rubato', 'dynamic', 'articulation', 'release', 'controls', 'strum', 'voices', 'strumTail', 'kit',
   'pedal', 'seed', 'chance', 'humanize', 'velocityRange',
