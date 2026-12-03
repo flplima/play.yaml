@@ -8,6 +8,13 @@ import { dragValue, findTargets, mapCursor, numberSpec, stepSize, stepValue } fr
 import { barsToBeats, snapToBar, stepBar } from './src/transport';
 import { effectiveProps, isNewScore, listTracks, ownValue } from './src/inspect';
 import type { EffectiveProp } from './src/inspect';
+import { CompletionContext } from '@codemirror/autocomplete';
+import { EditorState } from '@codemirror/state';
+import { DIRECTIVE_PROPS, ROOT_KEYS, TRACK_KEYS } from '@play.yaml/core';
+import { completeScore, hoverScore } from './src/codeAssist';
+import { cursorAt } from './src/codeContext';
+import { KEY_DOCS } from './src/codeDocs';
+import { barAtCursor } from './src/noteSpans';
 
 let passed = 0;
 function check(name: string, fn: () => void): void {
@@ -257,6 +264,108 @@ check('isNewScore tells an edit from another score', () => {
   assert.strictEqual(isNewScore(INSPECT, INSPECT.replace('    octave: 3\n', '')), false);
   assert.strictEqual(isNewScore(INSPECT, SCORE), true);
   assert.strictEqual(isNewScore(INSPECT, INSPECT), false);
+});
+
+// ── completions, hover docs and the live keys ──────────────────────────
+
+/** Split `|here|` marks: the text without the `‸`, and where it was. */
+function at(marked: string): [string, number] {
+  const pos = marked.indexOf('‸');
+  assert.ok(pos >= 0, 'no cursor mark');
+  return [marked.slice(0, pos) + marked.slice(pos + 1), pos];
+}
+/** The labels offered at the cursor, as CodeMirror would narrow them by prefix. */
+function offered(marked: string, explicit = false): string[] {
+  const [doc, pos] = at(marked);
+  const result = completeScore(new CompletionContext(EditorState.create({ doc }), pos, explicit));
+  if (!result) return [];
+  const typed = doc.slice(result.from, pos);
+  return result.options.map((o) => o.label).filter((label) => label.startsWith(typed));
+}
+function includes(list: string[], ...wanted: string[]): void {
+  for (const w of wanted) assert.ok(list.includes(w), `${w} missing from ${list.slice(0, 20).join(', ')}…`);
+}
+
+check('keys: the document, a track, a section, a section track, a directive', () => {
+  includes(offered('te‸'), 'tempo', 'tempo text');
+  includes(offered('tempo: 90\ntracks:\n  piano:\n    pre‸'), 'preset');
+  assert.deepStrictEqual(offered('tracks:\n  piano:\n    compos‸'), [], 'composer is only for the root');
+  assert.deepStrictEqual(offered('tracks:\n  pia‸'), [], 'a track name is the writer’s own');
+  includes(offered('tracks:\n  sax: { preset: flute }\nsections:\n  intro:\n    ‸', true), 'loop', 'wait', 'sax');
+  includes(offered('sections:\n  intro:\n    sax:\n      ga‸'), 'gate');
+  assert.deepStrictEqual(offered('sections:\n  intro:\n    sax:\n      prese‸'), []);
+  includes(offered('play:\n  - "c d"\n  - se‸'), 'set', 'seed');
+  includes(offered('play:\n  - arp: { chord: Dm7, mo‸'), 'mode');
+  includes(offered('controls:\n  exp‸'), 'expression');
+  includes(offered('tracks:\n  a: { pre‸'), 'preset');
+});
+check('keys already written are not offered again', () => {
+  assert.ok(!offered('tempo: 90\n‸', true).includes('tempo'));
+});
+check('values after a key', () => {
+  includes(offered('preset: cel‸'), 'cello', 'celesta');
+  includes(offered('tracks:\n  a:\n    preset: ‸'), 'piano', 'violin');
+  includes(offered('scale: g ly‸'), 'g lydian');
+  includes(offered('key: e‸'), 'eb major');
+  includes(offered('dynamic: mezzo‸'), 'mezzoforte', 'mezzopiano');
+  includes(offered('articulation: st‸'), 'staccato');
+  includes(offered('kit: ‸'), 'acoustic', '808');
+  includes(offered('set: legato, ped‸'), 'pedal per bar');
+  includes(offered('set: [legato, dol‸'), 'dolce');
+  includes(offered('tracks:\n  v: { preset: cho‸ }'), 'choir');
+  includes(offered('play:\n  - arp:\n      mode: up‸'), 'updown');
+});
+check('music: marks and drums where they are written, quiet among notes', () => {
+  includes(offered('play:\n  - "dol‸"'), 'dolce');
+  includes(offered('play:\n  - "dolce, cresc‸"'), 'crescendo');
+  includes(offered('play: "1 2 ||leg‸'), 'legato');
+  includes(offered('play: |\n  c d e f\n  stac‸'), 'staccato');
+  includes(offered('kit: acoustic\ntracks:\n  d:\n    play:\n      - "bd ~ s‸"'), 'sd');
+  includes(offered('tracks:\n  drums: { kit: 808 }\nsections:\n  a:\n    drums:\n      play: ["bd h‸"]'), 'hh');
+  assert.deepStrictEqual(offered('play:\n  - "c d e‸"'), []);
+  assert.deepStrictEqual(offered('play: |\n  c d‸'), []);
+});
+check('nothing in comments, lyrics, titles, or after a word typed in full', () => {
+  assert.deepStrictEqual(offered('tempo: 90 # pre‸'), []);
+  assert.deepStrictEqual(offered('lyrics: |\n  dol‸'), []);
+  assert.deepStrictEqual(offered('title: Pre‸'), []);
+  assert.deepStrictEqual(offered('sections:\n  a:\n    loop: false‸'), []);
+});
+check('cursorAt reads a list written at its key’s own indent', () => {
+  const [doc, pos] = at('tracks:\n  a:\n    play:\n    - "c"\n    - ‸');
+  assert.deepStrictEqual(cursorAt(doc, pos)!.path, ['tracks', 'a', 'play', '-']);
+  const [after, p] = at('tracks:\n  a:\n    play:\n    - "c"\n    gate‸');
+  assert.deepStrictEqual(cursorAt(after, p)!.path, ['tracks', 'a']);
+});
+check('hover explains keys and known words', () => {
+  const hover = (marked: string) => hoverScore(...at(marked));
+  assert.strictEqual(hover('te‸mpo: 90')!.body, KEY_DOCS.tempo);
+  assert.strictEqual(hover('tracks:\n  a:\n    pre‸set: cello')!.title, 'preset');
+  assert.match(hover('preset: cel‸lo')!.body, /Orchestra/);
+  assert.match(hover('dynamic: for‸te')!.body, /velocity 96/);
+  assert.strictEqual(hover('set: legato, molto vib‸rato')!.title, 'molto vibrato');
+  assert.strictEqual(hover('set: crescendo to for‸te over 2')!.title, 'forte');
+  assert.match(hover('play:\n  - "dol‸ce"')!.body, /Character/);
+  assert.match(hover('kit: 808\nplay: "bd s‸d"')!.body, /snare/);
+  assert.match(hover('scale: g lyd‸ian')!.body, /0 2 4 6/);
+  assert.strictEqual(hover('play: "c d‸ e"'), null);
+  assert.strictEqual(hover('tracks:\n  tem‸po:\n    play: c'), null, 'a track name');
+  assert.strictEqual(hover('title: for‸te'), null);
+  assert.strictEqual(hover('tempo: 90 # for‸te'), null);
+});
+check('every key the compiler takes has a hover line', () => {
+  for (const key of [...TRACK_KEYS, ...ROOT_KEYS, ...DIRECTIVE_PROPS]) assert.ok(KEY_DOCS[key], key);
+});
+check('barAtCursor finds the bar to play from', () => {
+  const score = 'tempo: 90\ntracks:\n  a:\n    play:\n      - "c d e f"\n      - "g a b c"  # two\n      - "~ ~ ~ ~"\n  b:\n    wait: 4\n    play:\n      - "1"\n';
+  const beat = (needle: string, offset = 0) => barAtCursor(score, score.indexOf(needle) + offset);
+  assert.strictEqual(beat('tempo'), 0);
+  assert.strictEqual(beat('"c d', 3), 0);
+  assert.strictEqual(beat('g a'), 4);
+  assert.strictEqual(beat('# two'), 4);
+  assert.strictEqual(beat('~ ~'), 8);
+  assert.strictEqual(beat('b:'), 16);
+  assert.strictEqual(barAtCursor(score, score.length), 16);
 });
 
 console.log(`${passed} checks passed.`);

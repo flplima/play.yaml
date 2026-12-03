@@ -46,7 +46,8 @@ import { useTransportKeys } from './useTransportKeys';
 import { loadRoutes, routeKey, saveRoutes, MidiRoute, RouteMap } from './routes';
 import { encodeMp3, renderSong } from './render';
 import { renderScore, scoreXml } from './score';
-import { buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
+import { barAtCursor, buildNoteSpans, findNoteSpan, NoteSpan, NotePick } from './noteSpans';
+import { codeAssist, liveKeys, LiveKeys } from './codeExtensions';
 import { revealRange, showDiagnostics } from './diagnostics';
 import { parseScore } from './parseScore';
 import { scrubNumbers } from './scrub';
@@ -67,7 +68,7 @@ import SoundSheet from './SoundSheet';
 import MoreSheet from './MoreSheet';
 
 /** Stable, so the editor is not reconfigured on every render (that would drop the lint state). `linter(null)` is the state `setDiagnostics` writes to. */
-const editorExtensions = [yaml(), playingNoteExtension, linter(null), lintGutter()];
+const editorExtensions = [yaml(), codeAssist, playingNoteExtension, linter(null), lintGutter()];
 
 type Source =
   | { kind: 'example'; name: string }
@@ -139,7 +140,12 @@ export default function App() {
   }, []);
   const [dirty, setDirty] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
-  const extensions = useMemo(() => [...editorExtensions, scrubNumbers(setStatus)], []);
+  // The editor's keys are bound once; this holds what they do on the latest render.
+  const keys = useRef<LiveKeys>({ run: () => {}, stop: () => {} });
+  const extensions = useMemo(
+    () => [...editorExtensions, scrubNumbers(setStatus), liveKeys(() => keys.current)],
+    [],
+  );
   // A status line is news, not state: it clears itself after a few seconds.
   // A running job ("Rendering MP3...") waits for the status that replaces it,
   // and a failure stays until the next action.
@@ -290,15 +296,18 @@ export default function App() {
   // running transport at an upcoming bar boundary — no Stop→Play. Debounced
   // so a burst of keystrokes schedules one splice.
   const liveSong = useRef<CompiledSong | null>(null);
+  const hotSwap = (handle: PlaybackHandle, next: CompiledSong) => {
+    liveSong.current = next;
+    void handle.update(next).then((bar) => {
+      if (bar != null && playback.current === handle) setStatus(`↻ live update from bar ${bar}`);
+    });
+  };
   useEffect(() => {
     const handle = playback.current;
     if (!handle || !song || song === liveSong.current) return;
     const timer = window.setTimeout(() => {
-      if (playback.current !== handle) return;
-      liveSong.current = song;
-      void handle.update(song).then((bar) => {
-        if (bar != null && playback.current === handle) setStatus(`↻ live update from bar ${bar}`);
-      });
+      // Ctrl+Enter may have sent it already.
+      if (playback.current === handle && song !== liveSong.current) hotSwap(handle, song);
     }, 300);
     return () => window.clearTimeout(timer);
   }, [song]);
@@ -458,6 +467,7 @@ export default function App() {
     }
     starting.current = false;
     playback.current = handle;
+    liveSong.current = song;
     setPlaying(true);
     setPaused(false);
     followEditor();
@@ -555,6 +565,29 @@ export default function App() {
     seekTo(stepBar(now, delta, measure, length));
   };
   useTransportKeys({ toggle: togglePlay, restart, step: stepBars });
+
+  // Live-coding keys, while the editor has focus.
+  keys.current = {
+    // Stopped: play from the cursor's bar. Playing: send the edit now instead
+    // of after the typing pause, and never jump: the music keeps its place.
+    run: (cursor) => {
+      if (!song) {
+        setStatus('Could not run: fix the error in the score first');
+        return;
+      }
+      const handle = playback.current;
+      if (!handle) {
+        startBeat.current = barAtCursor(text, cursor);
+        setCurrentBeat(startBeat.current);
+        void play();
+        return;
+      }
+      if (song !== liveSong.current) hotSwap(handle, song);
+      else setStatus('✓ already live');
+      if (handle.isPaused()) togglePlay();
+    },
+    stop,
+  };
 
   const practice = (large: boolean) => (
     <PracticeControls
@@ -741,7 +774,7 @@ export default function App() {
           {practice(false)}
         </PracticeMenu>
 
-        <Hint label={playing ? 'Stop (Space pauses)' : 'Play from the start or from the bar you clicked (Space)'}>
+        <Hint label={playing ? 'Stop (Ctrl/⌘+. in the editor). Space pauses' : 'Play from the start or from the bar you clicked (Space). In the editor, Ctrl/⌘+Enter plays from the cursor'}>
           <Button
             variant={playing ? 'destructive' : 'default'}
             size="lg"

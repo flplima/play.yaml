@@ -19,6 +19,13 @@ export interface NoteSpan {
   track?: string;
 }
 
+/** Where a measure is written, and when it starts. */
+export interface BarSpan {
+  from: number;
+  to: number;
+  startBeat: number;
+}
+
 /** One token that takes time: a note (or chord), a hold or a rest. */
 interface Leaf {
   from: number;
@@ -57,7 +64,7 @@ function groupLeaves(text: string, from: number, startBeat: number, endBeat: num
  * span. Measure strings are located by scanning the raw text in document
  * order, which sidesteps needing YAML source positions.
  */
-export function buildNoteSpans(text: string): NoteSpan[] {
+export function buildNoteSpans(text: string, onBar?: (bar: BarSpan) => void): NoteSpan[] {
   let doc: TrackNode;
   try {
     // Sections documents expand to per-track numbered plays, so the measure
@@ -93,6 +100,7 @@ export function buildNoteSpans(text: string): NoteSpan[] {
         if (idx === -1) idx = text.indexOf(m); // e.g. play: declared after tracks:
         if (idx === -1) continue;
         cursor = idx + m.length;
+        onBar?.({ from: idx, to: cursor, startBeat: (wait + mi) * measureBeats });
 
         const tokens = tokenSpans(m).filter((t) => !isMarkToken(t.text));
         const slots = divideByWeight(tokens.map((t) => t.text), measureBeats);
@@ -158,4 +166,27 @@ export interface NotePick {
 export function findNoteSpan(spans: NoteSpan[], pick: NotePick): NoteSpan | undefined {
   const at = spans.filter((s) => s.kind === 'note' && Math.abs(s.startBeat - pick.startBeat) < 1e-3);
   return at.find((s) => pick.track !== undefined && s.track === pick.track) ?? at[0];
+}
+
+/**
+ * The beat of the bar the cursor is in: the measure on its line (the one it is
+ * in or after), else the next measure below, else the last one above.
+ */
+export function barAtCursor(text: string, cursor: number): number {
+  const bars: BarSpan[] = [];
+  buildNoteSpans(text, (bar) => bars.push(bar));
+  const start = text.lastIndexOf('\n', cursor - 1) + 1;
+  const newline = text.indexOf('\n', cursor);
+  const end = newline < 0 ? text.length : newline;
+  // A repeat reads the same text again: the first time through is the one meant.
+  const first = (list: BarSpan[], order: (a: BarSpan, b: BarSpan) => number) =>
+    [...list].sort((a, b) => order(a, b) || a.startBeat - b.startBeat)[0];
+  const online = bars.filter((b) => b.from >= start && b.from < end);
+  const before = online.filter((b) => b.from <= cursor);
+  const found =
+    first(before, (a, b) => b.from - a.from) ??
+    first(online, (a, b) => a.from - b.from) ??
+    first(bars.filter((b) => b.from >= end), (a, b) => a.from - b.from) ??
+    first(bars, (a, b) => b.from - a.from);
+  return found?.startBeat ?? 0;
 }

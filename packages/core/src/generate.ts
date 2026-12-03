@@ -125,7 +125,7 @@ export interface ArpSpec {
   seed?: number;
 }
 
-const ARP_MODES = ['up', 'down', 'updown', 'downup', 'converge', 'diverge', 'random'] as const;
+export const ARP_MODES = ['up', 'down', 'updown', 'downup', 'converge', 'diverge', 'random'] as const;
 
 export function expandArp(spec: ArpSpec): string {
   const steps = spec.steps ?? 8;
@@ -285,6 +285,13 @@ export function expandWalk(spec: WalkSpec, state: WalkState): string {
   state.degree = current;
   return out.join(' ');
 }
+
+/** The parameters each generator reads (`spread:` also takes one key per token). */
+export const GENERATOR_PARAMS = {
+  spread: ['steps'] satisfies (keyof SpreadSpec)[],
+  arp: ['chord', 'notes', 'tones', 'mode', 'steps', 'octave', 'octaves', 'seed'] satisfies (keyof ArpSpec)[],
+  walk: ['steps', 'start', 'moves', 'weights', 'span', 'seed'] satisfies (keyof WalkSpec)[],
+};
 
 // ---------------------------------------------------------------------------
 // Humanize

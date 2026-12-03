@@ -613,6 +613,8 @@ It offers a YAML editor with syntax highlighting, the bundled example scores (ed
 
 The **Score** tab shows the score as sheet music on A4 pages. While the song plays, the sounding notes turn red and the page follows them. The **⬇ PDF** button downloads those pages as a PDF. The engraving library is a 0.4 MB download, fetched the first time you open the tab.
 
+In the Code tab, keys and words complete as you type (Ctrl+Space asks for them), hovering one says what it does, **Ctrl/⌘+Enter** plays from the bar the cursor is in (while playing, it applies your edit at once) and **Ctrl/⌘+.** stops.
+
 Two studio behaviors worth knowing:
 
 - **Live editing (hot-swap)**: edit the score *while it plays* — any change that compiles splices into the running transport at an upcoming bar boundary, Sonic-Pi-style, with no Stop→Play. The status bar reports the bar the update landed on; held MIDI notes from the old take are released on the barline.

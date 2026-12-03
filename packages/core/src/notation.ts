@@ -1579,7 +1579,7 @@ function buildPart(tracks: CompiledTrack[], indices: number[], index: number, na
   };
 }
 
-const METRONOME_MARKS: readonly MetronomeMarks[] = ['all', 'opening', 'none'];
+export const METRONOME_MARKS: readonly MetronomeMarks[] = ['all', 'opening', 'none'];
 
 /**
  * How the score asks its tempo to be printed: `tempo text:` (words over the
