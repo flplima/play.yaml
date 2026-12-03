@@ -20,8 +20,8 @@ on:
 # The studio's AI features: the proxy's URL and the reCAPTCHA Enterprise site
 # key, both public. While they hold the placeholder, the studio hides AI.
 env:
-  VITE_AI_URL: REPLACE_AFTER_SETUP
-  VITE_RECAPTCHA_KEY: REPLACE_AFTER_SETUP
+  VITE_AI_URL: https://ai-proxy-8172495370.us-central1.run.app
+  VITE_RECAPTCHA_KEY: 6Lec2T0uAAAAAI8DFPNTZ8rOXjm0BmoedhwqqjNd
 
 permissions:
   contents: read
