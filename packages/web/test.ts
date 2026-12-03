@@ -16,6 +16,7 @@ import { cursorAt } from './src/codeContext';
 import { KEY_DOCS } from './src/codeDocs';
 import { barRangesAt } from './src/swapFlash';
 import { barAtCursor } from './src/noteSpans';
+import { tempoCurve } from './src/lanesModel';
 
 let passed = 0;
 function check(name: string, fn: () => void): void {
@@ -399,4 +400,13 @@ check('auditionTracks finds a track and its nested ones by path', () => {
   assert.deepStrictEqual(auditionTracks(song, text, ['tracks', 'nope']), []);
 });
 
+// ── the timeline's lanes ─────────────────────────────────────────────────
+check('tempoCurve draws a jump as a step and a ramp as a slope', () => {
+  const { points, dots } = tempoCurve(120, [{ time: 4, bpm: 90, rampBeats: 0 }, { time: 8, bpm: 60, rampBeats: 4 }], 16);
+  assert.deepStrictEqual(points.map((p) => [p.beat, p.value]), [[0, 120], [4, 120], [4, 90], [8, 90], [12, 60], [16, 60]]);
+  assert.deepStrictEqual(dots.map((p) => [p.beat, p.value]), [[0, 120], [4, 90], [12, 60]]);
+});
+check('tempoCurve of a steady song is one flat line', () => {
+  assert.deepStrictEqual(tempoCurve(96, [], 8).points, [{ beat: 0, value: 96 }, { beat: 8, value: 96 }]);
+});
 console.log(`${passed} checks passed.`);
