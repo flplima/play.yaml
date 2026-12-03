@@ -1,19 +1,22 @@
 /**
  * TimelineLanes.tsx: lanes under the track rows, on the timeline's bar grid.
- * A tempo lane for the song. View only; lanesModel.ts works the curves out.
+ * A tempo lane for the song, and curve lanes (dynamics hairpins, CC changes)
+ * for the selected track. View only; lanesModel.ts works the curves out.
  *
  * Each curve is one SVG path: unlike a canvas, it has no width limit when a
  * long song is zoomed in, and the playhead never redraws it.
  */
 import { memo, useMemo } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
+import { X } from 'lucide-react';
 import type { CompiledSong } from '@play.yaml/core';
 import type { TrackPath } from './VisualEditor';
-import { barPosition, labelEvery } from './timelineModel';
+import { barPosition, labelEvery, trackRows } from './timelineModel';
 import type { BarMap } from './timelineModel';
-import { tempoCurve } from './lanesModel';
-import type { Point } from './lanesModel';
-import { GRUVBOX, fgAlpha } from './palette';
+import { controlNames, tempoCurve, trackLanes } from './lanesModel';
+import type { Point, TrackLane } from './lanesModel';
+import { GRUVBOX, fgAlpha, trackColor, withAlpha } from './palette';
+import { parseScore } from './parseScore';
 
 export interface TimelineLanesProps {
   song: CompiledSong | null;
@@ -25,6 +28,8 @@ export interface TimelineLanesProps {
   lanesW: number;
   selected: TrackPath | null;
   phone: boolean;
+  /** Deselect the track, which closes its curve lanes. */
+  onClose: () => void;
 }
 
 /** Printed values stay at least this far apart. */
@@ -43,8 +48,25 @@ function spaced(dots: readonly Point[], x: (beat: number) => number): { at: numb
 }
 
 const TimelineLanes = memo(function TimelineLanes(p: TimelineLanesProps) {
-  const { song, map, px, phone } = p;
+  const { song, text, map, px, selected, phone } = p;
+  const doc = useMemo(() => {
+    try {
+      return parseScore(text).doc;
+    } catch {
+      return null;
+    }
+  }, [text]);
   const tempo = useMemo(() => (song ? tempoCurve(song.bpm, song.tempoMap, map.end) : null), [song, map]);
+  const chosen = useMemo(() => {
+    if (!song || !selected) return null;
+    // The timeline's own rows say which compiled track a path is.
+    const key = selected.join('\u0000');
+    const row = trackRows(song, doc, map, []).find((r) => r.key === key);
+    if (row?.track == null) return null;
+    const lanes = trackLanes(song.tracks[row.track], controlNames(doc, selected), map.end);
+    return { name: row.name, color: trackColor(row.track), lanes };
+  }, [song, doc, map, selected]);
+
   const grid = useMemo<CSSProperties>(() => {
     const line = (step: number, alpha: number) =>
       `repeating-linear-gradient(90deg, ${fgAlpha(alpha)} 0 1px, transparent 1px ${step}px)`;
@@ -78,6 +100,17 @@ const TimelineLanes = memo(function TimelineLanes(p: TimelineLanesProps) {
           <Value key={l.at} left={l.at} text={bpmText(l.value)} />
         ))}
       </Lane>
+      {chosen?.lanes.map((lane, i) => (
+        <CurveLane
+          key={lane.key}
+          {...shared}
+          lane={lane}
+          x={x}
+          color={chosen.color}
+          height={phone ? 40 : 32}
+          close={i === 0 ? { name: chosen.name, run: p.onClose } : null}
+        />
+      ))}
     </div>
   );
 });
@@ -110,6 +143,52 @@ function Lane(p: LaneProps) {
   );
 }
 
+function CurveLane(p: {
+  lane: TrackLane;
+  x: (beat: number) => number;
+  color: string;
+  height: number;
+  namesW: number;
+  lanesW: number;
+  grid: CSSProperties;
+  close: { name: string; run: () => void } | null;
+}) {
+  const { lane, x, height } = p;
+  // Velocity and controls share MIDI's range, so lanes compare at a glance.
+  const y = (v: number) => height - 3 - (v / 127) * (height - 6);
+  const range = lane.low === lane.high ? String(lane.low) : `${lane.low}–${lane.high}`;
+  return (
+    <Lane
+      name={lane.label}
+      height={height}
+      namesW={p.namesW}
+      lanesW={p.lanesW}
+      grid={p.grid}
+      names={
+        <>
+          <span className="size-2 shrink-0 rounded-full" style={{ background: p.color }} />
+          <span className="min-w-0 flex-1 truncate" title={`${lane.label}, ${range}`}>
+            {lane.label} <span className="font-mono text-[10px] opacity-70">{range}</span>
+          </span>
+          {p.close && (
+            <button
+              type="button"
+              className="flex h-full w-8 shrink-0 items-center justify-center rounded hover:bg-accent hover:text-foreground"
+              title={`Close the curves of ${p.close.name}`}
+              aria-label={`Close the curves of ${p.close.name}`}
+              onClick={p.close.run}
+            >
+              <X className="size-3" />
+            </button>
+          )}
+        </>
+      }
+    >
+      <Line width={p.lanesW} height={height} curve={lane} x={x} y={y} color={p.color} fill />
+    </Lane>
+  );
+}
+
 function Value(p: { left: number; text: string }) {
   return (
     <span className="pointer-events-none absolute top-px pl-1 font-mono text-[10px] leading-none text-foreground" style={{ left: p.left }}>
@@ -126,6 +205,7 @@ function Line(p: {
   x: (beat: number) => number;
   y: (value: number) => number;
   color: string;
+  fill?: boolean;
 }) {
   const at = (point: Point) => `${p.x(point.beat).toFixed(1)} ${p.y(point.value).toFixed(1)}`;
   const { points, dots } = p.curve;
@@ -133,6 +213,12 @@ function Line(p: {
   const line = `M${points.map(at).join('L')}`;
   return (
     <svg className="pointer-events-none absolute inset-0" width={p.width} height={p.height} aria-hidden>
+      {p.fill && (
+        <path
+          d={`${line}V${p.height}H${p.x(points[0].beat).toFixed(1)}Z`}
+          fill={withAlpha(p.color, 0.15)}
+        />
+      )}
       <path data-curve="" d={line} fill="none" stroke={p.color} strokeWidth={1.5} strokeLinejoin="round" />
       <path d={dots.map((d) => `M${at(d)}h0`).join('')} stroke={p.color} strokeWidth={4} strokeLinecap="round" />
     </svg>
