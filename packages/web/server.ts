@@ -15,7 +15,7 @@ import { createServer } from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { playYamlApiMiddleware } from './serverMiddleware';
+import { badRequest, decodePath, playYamlApiMiddleware } from './serverMiddleware';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = process.env.PLAY_YAML_DIST ?? path.join(HERE, 'dist');
@@ -62,7 +62,8 @@ function sendFile(res: import('node:http').ServerResponse, file: string): void {
 
 const server = createServer((req, res) => {
   playYamlApiMiddleware(req, res, () => {
-    const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
+    const urlPath = decodePath((req.url ?? '/').split('?')[0]);
+    if (urlPath === undefined) return badRequest(res);
 
     // Resolve inside DIST and verify, so `..` cannot escape the build dir.
     const candidate = path.resolve(DIST, '.' + path.posix.normalize(urlPath));

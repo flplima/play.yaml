@@ -16,6 +16,21 @@ const VPO_MIME: Record<string, string> = {
   '.ogg': 'audio/ogg',
 };
 
+/** A percent-encoded path decoded, or undefined when it is malformed (like `/%`). */
+export function decodePath(encoded: string): string | undefined {
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Answer 400 to a URL that can't be decoded, instead of letting it crash the server. */
+export function badRequest(res: ServerResponse): void {
+  res.statusCode = 400;
+  res.end('bad request');
+}
+
 /**
  * The VPO library, served to the browser one file at a time. The studio's
  * sampler parses the `.sfz` program a track needs and fetches each `.wav`
@@ -23,7 +38,8 @@ const VPO_MIME: Record<string, string> = {
  */
 function serveVpo(url: string, req: IncomingMessage, res: ServerResponse): void {
   const root = vpoRoot();
-  const relative = decodeURIComponent(url.slice('/vpo/'.length));
+  const relative = decodePath(url.slice('/vpo/'.length));
+  if (relative === undefined) return badRequest(res);
   const ext = path.extname(relative).toLowerCase();
   if (!VPO_MIME[ext]) {
     res.statusCode = 403;
