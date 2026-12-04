@@ -3481,6 +3481,38 @@ check('warnings stop piling up', () => {
   assert.strictEqual(compileDoc({ play }).warnings.length, MAX_WARNINGS);
 });
 
+console.log('\nyaml, nothing dropped:');
+const unplaced = (src: string, line: number, text: string) => {
+  for (const parse of [parseYaml, parseYamlWithSource]) {
+    assert.throws(() => parse(src), (e: unknown) => {
+      assert.ok(e instanceof YamlError);
+      assert.strictEqual(e.message, "This line is indented in a way the score can't place. Check its spaces.");
+      assert.strictEqual(e.range.start.line, line);
+      assert.strictEqual(textAt(src, e.range), text);
+      return true;
+    });
+  }
+};
+check('a mis-indented key is an error at its line, not a dropped track', () => {
+  unplaced('tracks:\n  a:\n    play: ["c"]\n b:\n    play: ["d"]\n', 4, 'b:');
+  unplaced('tempo: 90\n  title: late\nplay: ["c"]\n', 2, 'title: late');
+});
+check('a line left of the first one is an error too', () => {
+  unplaced('  tempo: 90\nplay: ["c"]\n', 2, 'play: ["c"]');
+});
+check('a list not indented under its key is an error', () => {
+  unplaced('play:\n- "c"\n- "d"\n', 2, '- "c"');
+});
+check('a key among list items is an error', () => {
+  unplaced('play:\n  - "c"\n  tempo: 90\n', 3, 'tempo: 90');
+});
+check('the line number counts the lines of a block scalar above it', () => {
+  unplaced('a:\n    play: |\n      c\n      d\n  b: 1\n', 5, 'b: 1');
+});
+check('comments and blank lines at any indent are still fine', () => {
+  assert.deepStrictEqual(parseYaml('a:\n  b: 1\n\n      # note\n# note\n  c: 2\n'), { a: { b: 1, c: 2 } });
+});
+
 if (failed.length > 0) {
   console.error(`\n${passed} passed, ${failed.length} FAILED:\n  ${failed.join('\n  ')}`);
   process.exit(1);

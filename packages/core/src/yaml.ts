@@ -478,6 +478,14 @@ function parse(src: string, withSource: boolean): { doc: any; source?: YamlSourc
   const first = toks.length ? toks[0] : undefined;
   const rootStart = first ? startOf(first) : undefined;
   const doc = parseNode(first ? first.indent : 0);
+  // The parser stops at a line it can't place. Going on would drop it and all that follows.
+  const left = toks[pos];
+  if (left) {
+    throw new YamlError(
+      "This line is indented in a way the score can't place. Check its spaces.",
+      span(left.line, left.indent, left.text.length),
+    );
+  }
   if (!withSource) return { doc };
   return { doc, source: new YamlSource(src, doc, entries, rangeFrom(rootStart)) };
 }
