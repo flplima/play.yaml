@@ -581,4 +581,24 @@ check('an AI answer is applied only if it is one measure string and the score co
   });
 }
 
+import { decodePath, playYamlApiMiddleware } from './serverMiddleware';
+import type { IncomingMessage, ServerResponse } from 'http';
+
+{
+  check('a malformed URL decodes to undefined instead of throwing', () => {
+    assert.strictEqual(decodePath('/a%20b'), '/a b');
+    assert.strictEqual(decodePath('/%'), undefined);
+    assert.strictEqual(decodePath('/%E0%A4%A'), undefined);
+  });
+
+  check('the VPO route answers 400 to a malformed URL instead of crashing', () => {
+    const res = { statusCode: 0, body: '', end(text?: string) { this.body = text ?? ''; } };
+    let passedOn = false;
+    playYamlApiMiddleware({ url: '/vpo/%', method: 'GET' } as IncomingMessage,
+      res as unknown as ServerResponse, () => { passedOn = true; });
+    assert.strictEqual(res.statusCode, 400);
+    assert.ok(!passedOn);
+  });
+}
+
 console.log(`${passed} checks passed.`);
