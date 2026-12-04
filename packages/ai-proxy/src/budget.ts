@@ -1,6 +1,7 @@
 /**
  * budget.ts: what a Claude call cost, and how much of today's budget is left.
  */
+import { MAX_TOKENS } from './claude';
 
 /**
  * Claude Haiku 5.5 prices, in micro-dollars per token (= dollars per million
@@ -14,6 +15,20 @@ export const HAIKU_RATES = {
   cacheWrite: 0.1 * 1.25,
   cacheRead: 0.1 * 0.1,
 } as const;
+
+/**
+ * Input tokens one call may use, a generous bound: the reference is about
+ * 15K tokens, a 20,000-character score at most about 25K, and a retry adds
+ * the first answer.
+ */
+export const MAX_INPUT_TOKENS = 50_000;
+
+/**
+ * What a request reserves from today's budget before it calls Claude, in
+ * micro-dollars: the worst case of two calls, every input token at the
+ * dearest input rate (a cache write) plus MAX_TOKENS of output each.
+ */
+export const RESERVE_MICRO_USD = 2 * (MAX_INPUT_TOKENS * HAIKU_RATES.cacheWrite + MAX_TOKENS * HAIKU_RATES.output);
 
 /** The token counts of a response's `usage`; the cache fields may be null. */
 export interface UsageLike {
