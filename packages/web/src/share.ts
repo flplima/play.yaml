@@ -7,6 +7,9 @@
 
 const HASH_PREFIX = '#s=';
 
+/** The most a shared score may inflate to. Real scores are far smaller. */
+export const MAX_SHARE_BYTES = 4 * 1024 * 1024;
+
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
   const CHUNK = 0x8000; // keep String.fromCharCode under the argument limit
@@ -23,12 +26,32 @@ function fromBase64Url(text: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+/** Run bytes through a (de)compressor, giving up once the output passes `limit`. */
 async function pipe(
   bytes: Uint8Array<ArrayBuffer>,
   transform: CompressionStream | DecompressionStream,
+  limit = Infinity,
 ): Promise<Uint8Array> {
-  const stream = new Blob([bytes]).stream().pipeThrough(transform);
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader = new Blob([bytes]).stream().pipeThrough(transform).getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error('This shared score is too large.');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
 }
 
 /** Encode a score as a URL hash (`#s=…`). */
@@ -54,6 +77,7 @@ export async function decodeShareHash(hash: string): Promise<string | null> {
   const inflated = await pipe(
     fromBase64Url(hash.slice(HASH_PREFIX.length)),
     new DecompressionStream('deflate-raw'),
+    MAX_SHARE_BYTES,
   );
   return new TextDecoder().decode(inflated);
 }

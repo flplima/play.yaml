@@ -601,4 +601,17 @@ import type { IncomingMessage, ServerResponse } from 'http';
   });
 }
 
+{
+  const { MAX_SHARE_BYTES, decodeShareHash, encodeShareHash } = await import('./src/share');
+  const score = 'play: c d e f\n';
+  const roundTrip = await decodeShareHash(await encodeShareHash(score));
+  const huge = await encodeShareHash(' '.repeat(MAX_SHARE_BYTES + 1));
+  const refused = await decodeShareHash(huge).then(() => '', (error: Error) => error.message);
+
+  check('a share link round-trips, and one that inflates past the cap is refused', () => {
+    assert.strictEqual(roundTrip, score);
+    assert.match(refused, /too large/);
+  });
+}
+
 console.log(`${passed} checks passed.`);
