@@ -74,6 +74,7 @@ import SoundSheet from './SoundSheet';
 import MoreSheet from './MoreSheet';
 import { AiConsent, AiWaiting, FixButton } from './AiControls';
 import { useAi, type BarTarget } from './useAi';
+import { confirmDiscard, useUnloadGuard } from './unsaved';
 
 /** Stable, so the editor is not reconfigured on every render (that would drop the lint state). `linter(null)` is the state `setDiagnostics` writes to. */
 const editorExtensions = [yaml(), codeAssist, playingNoteExtension, swapFlashExtension, linter(null), lintGutter()];
@@ -132,12 +133,35 @@ export default function App() {
   // The default score's text is in the main chunk; any other stored score is
   // fetched right after the first paint (see the effect below).
   const [text, setText] = useState(firstExample === DEFAULT_EXAMPLE ? DEFAULT_CONTENT : '');
+  // What a file or a shared score held when it was opened or last saved. Examples
+  // keep their edits in memory instead (exampleEdits).
+  const [savedText, setSavedText] = useState('');
+  const dirty = source.kind !== 'example' && text !== savedText;
+  // One number per loaded score. It keys the editor, so each score gets its own
+  // undo history: Ctrl+Z never brings another score's text into this one.
+  const [scoreId, setScoreId] = useState(0);
+  const latest = useRef({ scoreId, text, dirty });
+  latest.current = { scoreId, text, dirty };
+  // Counts the loads asked for. A slow one that lands after a newer one is dropped.
+  const loadRequest = useRef(0);
+  /** The only way another score gets into the editor. */
+  const showScore = useCallback((next: Source, content: string) => {
+    latest.current = { scoreId: latest.current.scoreId + 1, text: content, dirty: false };
+    setScoreId(latest.current.scoreId);
+    setSource(next);
+    setText(content);
+    setSavedText(content);
+    setEditorFocused(false);
+  }, []);
   useEffect(() => {
     if (!firstExample || firstExample === DEFAULT_EXAMPLE) return;
     let live = true;
     loadExample(firstExample.name)
       .then((content) => {
-        if (live && content != null) setText((now) => (now === '' ? content : now));
+        // Not over another score, or over something already typed.
+        if (live && content != null && latest.current.scoreId === 0 && latest.current.text === '') {
+          showScore({ kind: 'example', name: firstExample.name }, content);
+        }
       })
       .catch(() => setStatus(`Could not load ${firstExample.title ?? firstExample.name}`));
     return () => {
@@ -146,7 +170,6 @@ export default function App() {
     // Once, for the score the page opened on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const [dirty, setDirty] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   // The editor's keys are bound once; this holds what they do on the latest render.
   const keys = useRef<LiveKeys>({ run: () => {}, stop: () => {} });
@@ -198,6 +221,9 @@ export default function App() {
   // In-session edits to examples survive switching between them, but are never
   // written anywhere.
   const exampleEdits = useRef(new Map<string, string>());
+  /** Each edited example as it was, so undoing every change leaves nothing to lose. */
+  const exampleOriginals = useRef(new Map<string, string>());
+  useUnloadGuard(dirty || exampleEdits.current.size > 0);
   const playback = useRef<PlaybackHandle | null>(null);
   const editorView = useRef<EditorView | null>(null);
   // The editor turns its pages with the playback until you scroll it yourself.
@@ -280,8 +306,12 @@ export default function App() {
 
   const handleEdit = (value: string) => {
     setText(value);
-    if (source.kind === 'example') exampleEdits.current.set(source.name, value);
-    else if (source.kind === 'file') setDirty(true);
+    if (source.kind === 'example') {
+      const { name } = source;
+      if (!exampleOriginals.current.has(name)) exampleOriginals.current.set(name, text);
+      if (value === exampleOriginals.current.get(name)) exampleEdits.current.delete(name);
+      else exampleEdits.current.set(name, value);
+    }
     clearShareHash(); // an edited score no longer matches the link in the address bar
     // Re-anchor highlights to the edited text so they stay accurate mid-playback.
     if (playback.current) noteSpans.current = buildNoteSpans(value);
@@ -334,20 +364,21 @@ export default function App() {
   }, [song]);
 
   const selectExample = async (name: string) => {
-    stop();
+    const request = ++loadRequest.current;
     const example = EXAMPLES.find((e) => e.name === name);
     if (!example) return;
     // A score never opened online is not in the offline cache: say so, don't throw.
     const content = exampleEdits.current.get(name) ?? (await loadExample(name).catch(() => undefined));
+    if (request !== loadRequest.current) return;
     if (content == null) {
       setStatus(`Could not load ${example.title ?? name}`);
       return;
     }
+    if (!confirmDiscard(latest.current.dirty)) return;
+    stop();
     clearShareHash();
     setExampleName(name);
-    setSource({ kind: 'example', name });
-    setText(content);
-    setDirty(false);
+    showScore({ kind: 'example', name }, content);
     setStatus(null);
   };
 
@@ -356,13 +387,16 @@ export default function App() {
   useEffect(() => {
     const loadFromHash = async () => {
       if (!isShareHash()) return;
+      const request = ++loadRequest.current;
       try {
         const shared = await decodeShareHash(location.hash);
-        if (shared == null) return;
+        if (shared == null || request !== loadRequest.current) return;
+        if (!confirmDiscard(latest.current.dirty)) {
+          clearShareHash(); // the address bar must not name a score that isn't on screen
+          return;
+        }
         stop();
-        setSource({ kind: 'shared' });
-        setText(shared);
-        setDirty(false);
+        showScore({ kind: 'shared' }, shared);
         setStatus('Loaded score from share link');
       } catch {
         setStatus('Could not read the share link — it may be truncated');
@@ -372,7 +406,7 @@ export default function App() {
     const onHashChange = () => void loadFromHash();
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, [stop]);
+  }, [stop, showScore]);
 
   const shareLink = async () => {
     const hash = await encodeShareHash(text);
@@ -395,13 +429,13 @@ export default function App() {
       const [handle] = await window.showOpenFilePicker({
         types: [{ description: 'play.yaml score', accept: { 'application/yaml': ['.yaml', '.yml'] } }],
       });
+      const request = ++loadRequest.current;
       const file = await handle.getFile();
       const content = await file.text();
+      if (request !== loadRequest.current || !confirmDiscard(latest.current.dirty)) return;
       stop();
       clearShareHash();
-      setSource({ kind: 'file', name: file.name, handle });
-      setText(content);
-      setDirty(false);
+      showScore({ kind: 'file', name: file.name, handle }, content);
       setStatus(null);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return; // picker dismissed
@@ -412,13 +446,13 @@ export default function App() {
   /** The picker's choice where there is no File System Access: read once, saved as a download. */
   const openPicked = async (file: File | undefined) => {
     if (!file) return;
+    const request = ++loadRequest.current;
     try {
       const content = await file.text();
+      if (request !== loadRequest.current || !confirmDiscard(latest.current.dirty)) return;
       stop();
       clearShareHash();
-      setSource({ kind: 'file', name: file.name, handle: null });
-      setText(content);
-      setDirty(false);
+      showScore({ kind: 'file', name: file.name, handle: null }, content);
       setStatus(null);
     } catch (err) {
       setStatus(`Could not open file: ${err instanceof Error ? err.message : String(err)}`);
@@ -429,7 +463,7 @@ export default function App() {
     if (source.kind !== 'file') return;
     if (!source.handle) {
       download(new Blob([text], { type: 'text/yaml' }), source.name);
-      setDirty(false);
+      setSavedText(text);
       setStatus(`Downloaded ${source.name}`);
       return;
     }
@@ -437,12 +471,14 @@ export default function App() {
       const writable = await source.handle.createWritable();
       await writable.write(text);
       await writable.close();
-      setDirty(false);
+      // Only what was written is saved: text typed during the write stays unsaved.
+      // And not if another score was opened meanwhile.
+      if (latest.current.scoreId === scoreId) setSavedText(text);
       setStatus(`Saved ${source.name}`);
     } catch (err) {
       setStatus(`Could not save: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [source, text]);
+  }, [source, text, scoreId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -898,7 +934,7 @@ export default function App() {
         : (lastGoodSong?.title ?? 'Shared score');
   const songSubtitle =
     source.kind === 'example' ? example?.composer : source.kind === 'file' ? lastGoodSong?.title : 'from a share link';
-  const edited = source.kind === 'file' ? dirty : source.kind === 'example' && exampleEdits.current.has(source.name);
+  const edited = source.kind === 'example' ? exampleEdits.current.has(source.name) : dirty;
 
   return (
     <TooltipProvider delayDuration={400} skipDelayDuration={200}>
@@ -1122,6 +1158,7 @@ export default function App() {
           >
             {playing && !editorFollowing && <FollowButton onClick={followEditor} />}
             <CodeMirror
+              key={scoreId}
               value={text}
               onChange={handleEdit}
               onCreateEditor={(view) => {
