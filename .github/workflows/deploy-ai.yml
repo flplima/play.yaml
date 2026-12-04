@@ -94,15 +94,30 @@ jobs:
           docker push "$image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
 
+      # No --allow-unauthenticated here: the budget guard closes the proxy by
+      # removing allUsers from run.invoker, and a deploy with that flag would
+      # open it again. A deploy keeps the current IAM policy; only the first
+      # one, which creates the service, opens it to the public. To reopen it
+      # by hand after the guard closed it:
+      #   gcloud run services add-iam-policy-binding ai-proxy --project play-yaml --region us-central1 --member allUsers --role roles/run.invoker
       - name: Deploy the proxy
         env:
           IMAGE: ${{ steps.image.outputs.image }}
         run: |
+          # Any other error than "not found" stops the deploy, so a failed
+          # describe can never open a service the guard closed.
+          if out="$(gcloud run services describe ai-proxy --region "$REGION" --format 'value(metadata.name)' 2>&1)"; then
+            existed=true
+          elif grep -qi 'cannot find service' <<< "$out"; then
+            existed=false
+          else
+            echo "$out" >&2
+            exit 1
+          fi
           gcloud run deploy ai-proxy \
             --image "$IMAGE" \
             --region "$REGION" \
             --service-account "$RUNTIME_SA" \
-            --allow-unauthenticated \
             --min-instances 0 \
             --max-instances 2 \
             --concurrency 20 \
@@ -112,6 +127,13 @@ jobs:
             --set-secrets ANTHROPIC_FEDERATION=anthropic-federation:latest \
             --set-env-vars "GCP_PROJECT=$PROJECT,REGION=$REGION,RECAPTCHA_KEY=$RECAPTCHA_KEY,ALLOWED_ORIGINS=https://flplima.github.io,DAILY_BUDGET_USD=0.33" \
             --quiet
+          if [ "$existed" = false ]; then
+            gcloud run services add-iam-policy-binding ai-proxy \
+              --region "$REGION" \
+              --member allUsers \
+              --role roles/run.invoker \
+              --quiet
+          fi
 
       - name: Deploy the budget guard
         env:
