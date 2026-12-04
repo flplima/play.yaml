@@ -195,9 +195,9 @@ async function main() {
   });
 
   console.log('routes, origins and validation');
-  await check('healthz answers without an origin', async () => {
+  await check('health answers without an origin', async () => {
     const { app } = setup();
-    const res = await app({ method: 'GET', path: '/healthz', headers: {}, body: '', ip: '1' });
+    const res = await app({ method: 'GET', path: '/health', headers: {}, body: '', ip: '1' });
     assert.strictEqual(res.status, 200);
   });
   await check('an unknown origin gets 403 and no CORS headers', async () => {

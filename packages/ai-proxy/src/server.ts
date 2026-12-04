@@ -41,7 +41,7 @@ function main(): void {
   if (process.env.ROLE === 'guard') {
     handler = async (req, res) => {
       const body = (await readBody(req, MAX_BODY_BYTES)) ?? '';
-      if (req.method === 'GET' && req.url === '/healthz') {
+      if (req.method === 'GET' && req.url === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
         return;
       }

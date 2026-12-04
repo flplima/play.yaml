@@ -225,7 +225,7 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
         Object.assign(res.headers, corsHeaders(origin));
       }
     }
-    if (req.path !== '/healthz') {
+    if (req.path !== '/health') {
       log({
         route,
         status: res.status,
@@ -238,7 +238,7 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
   };
 
   async function handle(req: AppRequest, cost: { micro: number }): Promise<AppResponse> {
-    if (req.path === '/healthz' && req.method === 'GET') return json(200, { ok: true });
+    if (req.path === '/health' && req.method === 'GET') return json(200, { ok: true });
 
     const routes: Record<string, string[]> = { '/v1/status': ['GET'], '/v1/fix': ['POST'], '/v1/bar': ['POST'] };
     const methods = routes[req.path];
