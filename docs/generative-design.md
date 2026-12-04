@@ -192,8 +192,7 @@ Lineage: SuperCollider `Pwalk`/`Pbrown` and FoxDot `PWalk` (concept only).
 - markov: {steps: 8, start: 1, moves: {1: {3: 0.5, 5: 0.5}, 3: {1: 1.0}}}
 
 # L-system (Prusinkiewicz 1986)
-- lsystem: {axiom: F, rules: {F: "F+G", G: "F-"}, depth: 4,
-            map: {F: {step: 1}, G: {step: -2}, "+": {dur: 0.5}}}
+- lsystem: {axiom: F, rules: {F: "F+G", G: "F-"}, depth: 4, map: {F: {step: 1}, G: {step: -2}, "+": {dur: 0.5}}}
 
 # Talea (abjad-ext-rmakers, MIT — cyclic counts, negative = rest)
 - talea: {counts: [3, 2, -1, 2], denominator: 16, note: 1}
