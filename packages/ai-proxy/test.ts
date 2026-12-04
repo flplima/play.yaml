@@ -5,9 +5,9 @@
  */
 import assert from 'assert';
 import Anthropic from '@anthropic-ai/sdk';
-import { createApp } from './src/app';
+import { STATUS_CACHE_MS, createApp } from './src/app';
 import type { AppRequest, Deps } from './src/app';
-import { HAIKU_RATES, budgetDay, budgetLeft, costMicroUsd } from './src/budget';
+import { HAIKU_RATES, MAX_INPUT_TOKENS, RESERVE_MICRO_USD, budgetDay, budgetLeft, costMicroUsd } from './src/budget';
 import { applyLineEdits, checkBar, replaceBar } from './src/check';
 import { MAX_TOKENS, MODEL, makeAsk } from './src/claude';
 import type { Answer, Ask } from './src/claude';
@@ -33,6 +33,7 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
 }
 
 const ORIGIN = 'https://studio.example';
+const HOST = 'studio.example';
 const NOW = Date.UTC(2026, 11, 3, 12, 0, 0);
 const DAY = '2026-12-03';
 
@@ -83,7 +84,7 @@ function scripted(answers: (Record<string, unknown> | undefined)[]): Ask & { pro
 }
 
 function setup(over: Partial<Deps> & { answers?: (Record<string, unknown> | undefined)[] } = {}) {
-  const gcp = fakeGcp();
+  const gcp = fakeGcp(HOST);
   const ask = scripted(over.answers ?? []);
   const logs: Record<string, unknown>[] = [];
   let clock = NOW;
@@ -267,18 +268,22 @@ async function main() {
 
   console.log('reCAPTCHA');
   for (const [name, assessment] of [
-    ['an invalid token', { valid: false, action: 'fix', score: 0.9 }],
-    ['a token for another action', { valid: true, action: 'bar', score: 0.9 }],
-    ['a score under 0.5', { valid: true, action: 'fix', score: 0.3 }],
+    ['an invalid token', { valid: false, action: 'fix', score: 0.9, hostname: HOST, invalidReason: 'EXPIRED' }],
+    ['a token for another action', { valid: true, action: 'bar', score: 0.9, hostname: HOST, invalidReason: '' }],
+    ['a score under 0.5', { valid: true, action: 'fix', score: 0.3, hostname: HOST, invalidReason: '' }],
+    ['a token made on another site', { valid: true, action: 'fix', score: 0.9, hostname: 'evil.example', invalidReason: '' }],
+    ['a token with no hostname', { valid: true, action: 'fix', score: 0.9, hostname: '', invalidReason: '' }],
   ] as const) {
-    await check(`${name} is refused with 403 forbidden`, async () => {
-      const gcp = fakeGcp();
+    await check(`${name} is refused with 403 forbidden, nothing reserved`, async () => {
+      const gcp = fakeGcp(HOST);
       gcp.assess = async () => assessment;
-      const { app, ask } = setup({ gcp, answers: [goodFix] });
+      const { app, ask, logs } = setup({ gcp, answers: [goodFix] });
       const res = await app(post('/v1/fix', fixBody()));
       assert.strictEqual(res.status, 403);
       assert.strictEqual(JSON.parse(res.body).error, 'forbidden');
       assert.strictEqual(ask.prompts.length, 0);
+      assert.strictEqual(gcp.spend.get(DAY) ?? 0, 0);
+      if (!assessment.valid) assert.ok(logs.some((l) => l.event === 'recaptcha_invalid' && l.reason === 'EXPIRED'));
     });
   }
   await check('the assessment asks for the route\'s action', async () => {
@@ -286,7 +291,7 @@ async function main() {
     const seen: string[] = [];
     gcp.assess = async (token, action) => {
       seen.push(`${token}:${action}`);
-      return { valid: true, action, score: 0.7 };
+      return { valid: true, action, score: 0.7, hostname: HOST, invalidReason: '' };
     };
     const { app } = setup({ gcp, answers: [{ measure: 'g g a a', note: 'n' }, goodFix] });
     await app(post('/v1/bar', barBody()));
@@ -314,19 +319,80 @@ async function main() {
     assert.strictEqual(allowed, 30);
     assert.ok(limiter.take('ip', NOW + 86_400_000 + 10), 'the oldest hit fell out of the day');
   });
-  await check('the IP is the first X-Forwarded-For entry', () => {
-    assert.strictEqual(clientIp('203.0.113.9, 10.0.0.1', '10.0.0.2'), '203.0.113.9');
+  await check('the IP is the last X-Forwarded-For entry, the one Cloud Run appends', () => {
+    assert.strictEqual(clientIp('203.0.113.9', '10.0.0.2'), '203.0.113.9');
+    // Whatever the client puts in front, the address Cloud Run saw is last.
+    assert.strictEqual(clientIp('1.2.3.4, 203.0.113.9', '10.0.0.2'), '203.0.113.9');
+    assert.strictEqual(clientIp('5.6.7.8,  203.0.113.9 ', '10.0.0.2'), '203.0.113.9');
     assert.strictEqual(clientIp(undefined, '10.0.0.2'), '10.0.0.2');
+    assert.strictEqual(clientIp('', '10.0.0.2'), '10.0.0.2');
+    assert.strictEqual(clientIp('1.2.3.4, ', '10.0.0.2'), '10.0.0.2');
   });
 
   console.log('daily budget');
-  await check('spent ≥ budget: 429 budget_spent before any Claude call', async () => {
+  await check('the reservation is the worst case of two calls at the dearest input rate', () => {
+    assert.strictEqual(RESERVE_MICRO_USD, 2 * (MAX_INPUT_TOKENS * 0.125 + MAX_TOKENS * 0.5));
+    assert.ok(RESERVE_MICRO_USD < 330_000 / 10, 'a $0.33 day still fits a fair number of requests');
+  });
+  await check('spent ≥ budget: 429 budget_spent before reCAPTCHA or any Claude call', async () => {
     const { app, gcp, ask } = setup({ answers: [goodFix] });
+    let assessed = 0;
+    const assess = gcp.assess;
+    gcp.assess = async (t, a) => { assessed++; return assess(t, a); };
     gcp.spend.set(DAY, 330_000);
     const res = await app(post('/v1/fix', fixBody()));
     assert.strictEqual(res.status, 429);
     assert.strictEqual(JSON.parse(res.body).error, 'budget_spent');
     assert.strictEqual(ask.prompts.length, 0);
+    assert.strictEqual(assessed, 0, 'no paid assessment once the budget is spent');
+    assert.strictEqual(gcp.spend.get(DAY), 330_000);
+  });
+  await check('the gate runs rate limit, budget read, reCAPTCHA, reservation, in that order', async () => {
+    const { app, gcp } = setup({ answers: [goodFix] });
+    const order: string[] = [];
+    const { spentMicroUsd, assess, addSpend } = gcp;
+    gcp.spentMicroUsd = async (d) => { order.push('read'); return spentMicroUsd(d); };
+    gcp.assess = async (t, a) => { order.push('recaptcha'); return assess(t, a); };
+    gcp.addSpend = async (d, m) => { order.push(m === RESERVE_MICRO_USD ? 'reserve' : 'settle'); return addSpend(d, m); };
+    assert.strictEqual((await app(post('/v1/fix', fixBody()))).status, 200);
+    assert.deepStrictEqual(order, ['read', 'recaptcha', 'reserve', 'settle']);
+  });
+  await check('a reservation that would pass the budget is given back: 429, no Claude call', async () => {
+    const { app, gcp, ask } = setup({ answers: [goodFix] });
+    gcp.spend.set(DAY, 330_000 - RESERVE_MICRO_USD + 1);
+    const res = await app(post('/v1/fix', fixBody()));
+    assert.strictEqual(res.status, 429);
+    assert.strictEqual(JSON.parse(res.body).error, 'budget_spent');
+    assert.strictEqual(ask.prompts.length, 0);
+    assert.strictEqual(gcp.spend.get(DAY), 330_000 - RESERVE_MICRO_USD + 1);
+  });
+  await check('a burst of requests never lets more calls through than the budget holds', async () => {
+    // Many requests at once, from many IPs; Claude answers slowly.
+    const gcp = fakeGcp(HOST);
+    let calls = 0;
+    let peak = 0;
+    const ask: Ask = async () => {
+      calls++;
+      peak = Math.max(peak, gcp.spend.get(DAY) ?? 0);
+      await new Promise((r) => setTimeout(r, 5));
+      return { json: goodFix, usage: USAGE };
+    };
+    const { app } = setup({ gcp, ask });
+    const results = await Promise.all(Array.from({ length: 60 }, (_, i) =>
+      app(post('/v1/fix', fixBody(), { ip: `198.51.100.${i}` }))));
+    const ok = results.filter((r) => r.status === 200).length;
+    assert.strictEqual(ok, Math.floor(330_000 / RESERVE_MICRO_USD));
+    assert.strictEqual(calls, ok);
+    assert.ok(peak <= 330_000, `the counter peaked at ${peak}`);
+    assert.ok(results.every((r) => r.status === 200 || JSON.parse(r.body).error === 'budget_spent'));
+    assert.strictEqual(gcp.spend.get(DAY), Math.ceil(costMicroUsd(USAGE)) * ok);
+  });
+  await check('Claude timing out keeps the whole reservation spent', async () => {
+    const { app, gcp } = setup({ ask: async () => { throw new Error('timeout'); } });
+    gcp.spend.set(DAY, 1000);
+    const res = await app(post('/v1/bar', barBody()));
+    assert.strictEqual(res.status, 502);
+    assert.strictEqual(gcp.spend.get(DAY), 1000 + RESERVE_MICRO_USD);
   });
   await check('an answer adds its cost to today and reports budgetLeft', async () => {
     const { app, gcp } = setup({ answers: [goodFix] });
@@ -342,6 +408,22 @@ async function main() {
     const res = await app(post('/v1/fix', fixBody()));
     assert.strictEqual(res.status, 502);
     assert.strictEqual(gcp.spend.get(DAY), 640);
+  });
+  await check('status reads Firestore at most once every 10 s', async () => {
+    const { app, gcp, tick } = setup();
+    let reads = 0;
+    const read = gcp.spentMicroUsd;
+    gcp.spentMicroUsd = async (d) => { reads++; return read(d); };
+    const status = async () => JSON.parse((await app({ method: 'GET', path: '/v1/status', headers: { origin: ORIGIN }, body: '', ip: '1' })).body);
+    gcp.spend.set(DAY, 33_000);
+    assert.strictEqual((await status()).budgetLeft, 0.9);
+    gcp.spend.set(DAY, 165_000);
+    tick(STATUS_CACHE_MS - 1);
+    assert.strictEqual((await status()).budgetLeft, 0.9);
+    assert.strictEqual(reads, 1);
+    tick(1);
+    assert.strictEqual((await status()).budgetLeft, 0.5);
+    assert.strictEqual(reads, 2);
   });
 
   console.log('answers');
@@ -496,21 +578,37 @@ async function main() {
           return new Response(JSON.stringify({ fields: { spentMicroUsd: { integerValue: '1234' } } }));
         }
         if (url.includes('assessments')) {
-          return new Response(JSON.stringify({ tokenProperties: { valid: true, action: 'bar' }, riskAnalysis: { score: 0.8 } }));
+          const valid = JSON.parse(String(init.body)).event.token === 't';
+          return new Response(JSON.stringify(valid
+            ? { tokenProperties: { valid: true, action: 'bar', hostname: 'studio.example' }, riskAnalysis: { score: 0.8 } }
+            : { tokenProperties: { valid: false, invalidReason: 'MALFORMED' } }));
+        }
+        if (url.endsWith(':commit')) {
+          return new Response(JSON.stringify({ writeResults: [{ transformResults: [{ integerValue: '1554' }] }] }));
         }
         return new Response('{}');
       }) as typeof fetch,
     });
     assert.strictEqual(await gcp.spentMicroUsd('2026-12-02'), 0);
     assert.strictEqual(await gcp.spentMicroUsd('2026-12-03'), 1234);
-    await gcp.addSpend('2026-12-03', 320.4);
+    assert.strictEqual(await gcp.addSpend('2026-12-03', 320.4), 1554);
     const commit = seen[2];
     assert.strictEqual(commit.url, 'https://firestore.googleapis.com/v1/projects/proj/databases/(default)/documents:commit');
     assert.deepStrictEqual(commit.body.writes[0].updateTransforms, [{ fieldPath: 'spentMicroUsd', increment: { integerValue: '320' } }]);
     assert.strictEqual(commit.body.writes[0].update.name, 'projects/proj/databases/(default)/documents/budget/2026-12-03');
-    assert.deepStrictEqual(await gcp.assess('t', 'bar'), { valid: true, action: 'bar', score: 0.8 });
+    assert.deepStrictEqual(await gcp.assess('t', 'bar'),
+      { valid: true, action: 'bar', score: 0.8, hostname: 'studio.example', invalidReason: '' });
     assert.strictEqual(seen[3].url, 'https://recaptchaenterprise.googleapis.com/v1/projects/proj/assessments');
     assert.deepStrictEqual(seen[3].body, { event: { token: 't', siteKey: 'site', expectedAction: 'bar' } });
+    assert.deepStrictEqual(await gcp.assess('junk', 'bar'),
+      { valid: false, action: '', score: 0, hostname: '', invalidReason: 'MALFORMED' });
+  });
+  await check('a commit answer without the new total is an error', async () => {
+    const gcp = realGcp({
+      project: 'proj', region: 'reg', recaptchaKey: 'site', token: async () => 'tok',
+      fetch: (async () => new Response('{"writeResults":[{}]}')) as typeof fetch,
+    });
+    await assert.rejects(gcp.addSpend('2026-12-03', 1), /no new total/);
   });
 
   console.log('budget guard');

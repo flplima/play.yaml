@@ -32,7 +32,7 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string | un
 function main(): void {
   const config = readConfig();
   const gcp = config.gcpFake
-    ? fakeGcp()
+    ? fakeGcp(config.allowedOrigins[0] ? new URL(config.allowedOrigins[0]).hostname : undefined)
     : realGcp({ project: config.gcpProject, region: config.region, recaptchaKey: config.recaptchaKey });
   const port = Number(process.env.PORT ?? 8080);
 

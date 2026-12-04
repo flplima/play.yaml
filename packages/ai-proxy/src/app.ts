@@ -4,7 +4,7 @@
  * server.ts wires it to node:http.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { budgetDay, budgetLeft, costMicroUsd } from './budget';
+import { RESERVE_MICRO_USD, budgetDay, budgetLeft, costMicroUsd } from './budget';
 import { checkBar, checkFix } from './check';
 import type { Checked } from './check';
 import { BAR_SCHEMA, FIX_SCHEMA, barPrompt, fixPrompt, retryPrompt } from './claude';
@@ -21,7 +21,7 @@ export interface AppRequest {
   headers: Record<string, string | undefined>;
   /** The body as text; undefined when it was over the size limit. */
   body: string | undefined;
-  /** The client's IP (first X-Forwarded-For entry). */
+  /** The client's IP (last X-Forwarded-For entry, see clientIp). */
   ip: string;
 }
 
@@ -42,6 +42,21 @@ export interface Deps {
 
 /** Lowest reCAPTCHA score a request may have. */
 export const MIN_RECAPTCHA_SCORE = 0.5;
+
+/** How long GET /v1/status trusts the spend it last read, in ms. */
+export const STATUS_CACHE_MS = 10_000;
+
+/**
+ * What one request has cost so far. `reserved` was taken from `day`'s
+ * budget before Claude was called; `keep` means a call failed midway and
+ * Anthropic may have billed it, so the reservation stays spent.
+ */
+interface Cost {
+  micro: number;
+  reserved: number;
+  day: string;
+  keep: boolean;
+}
 
 class HttpError extends Error {
   constructor(readonly status: number, readonly code: ErrorResponse['error'], message: string) {
@@ -75,16 +90,41 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
     Vary: 'Origin',
   });
 
+  const budgetMicro = config.dailyBudgetUsd * 1e6;
+  const hostnames = new Set(config.allowedOrigins.map((origin) => {
+    try {
+      return new URL(origin).hostname;
+    } catch {
+      return '';
+    }
+  }).filter(Boolean));
+
+  /** The last spend read or written, so status doesn't read Firestore on every call. */
+  let known: { day: string; spent: number; at: number } | undefined;
+  const remember = (day: string, spent: number) => {
+    known = { day, spent, at: now() };
+  };
+
   async function spentToday(): Promise<number> {
-    return gcp.spentMicroUsd(budgetDay(now()));
+    const day = budgetDay(now());
+    const spent = await gcp.spentMicroUsd(day);
+    remember(day, spent);
+    return spent;
   }
 
-  /** Check the token: valid, made for this action, and likely human. */
+  async function spentTodayCached(): Promise<number> {
+    const day = budgetDay(now());
+    if (known && known.day === day && now() - known.at < STATUS_CACHE_MS) return known.spent;
+    return spentToday();
+  }
+
+  /** Check the token: valid, made on the studio's page for this action, and likely human. */
   async function recaptcha(token: string, action: string): Promise<void> {
     let ok = false;
     try {
       const a = await gcp.assess(token, action);
-      ok = a.valid && a.action === action && a.score >= MIN_RECAPTCHA_SCORE;
+      if (!a.valid) log({ event: 'recaptcha_invalid', reason: a.invalidReason.slice(0, 100) });
+      ok = a.valid && a.action === action && hostnames.has(a.hostname) && a.score >= MIN_RECAPTCHA_SCORE;
     } catch (error) {
       log({ event: 'recaptcha_error', message: error instanceof Error ? error.message : String(error) });
     }
@@ -99,7 +139,7 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
     prompt: string,
     schema: Record<string, unknown>,
     check: (answer: Record<string, unknown>) => Checked<T>,
-    cost: { micro: number },
+    cost: Cost,
   ): Promise<{ value: T; note: string }> {
     let user = prompt;
     let lastError = '';
@@ -108,6 +148,8 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
       try {
         answer = await ask(user, schema);
       } catch (error) {
+        // A timeout or a dropped connection may still have been billed.
+        cost.keep = true;
         log({ event: 'anthropic_error', message: error instanceof Error ? error.message : String(error) });
         throw new HttpError(502, 'upstream', 'The AI service is not answering right now. Try again in a minute.');
       }
@@ -128,29 +170,45 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
     throw new HttpError(502, 'upstream', "The AI couldn't come up with an answer that compiles. Try again, or edit it by hand.");
   }
 
-  /** Everything a POST does before Claude: switch, rate limit, reCAPTCHA, budget. */
-  async function gate(ip: string, token: string, action: string): Promise<void> {
+  /**
+   * Everything a POST does before Claude, cheapest first: the rate limit,
+   * a read of today's spend, reCAPTCHA (billed per assessment), then the
+   * reservation, which holds back the worst case a request can cost so a
+   * burst across instances can't overshoot the budget.
+   */
+  async function gate(ip: string, token: string, action: string, cost: Cost): Promise<void> {
     if (!limiter.take(ip, now())) {
       throw new HttpError(429, 'rate_limited', 'Too many AI requests from here. Try again later.');
     }
+    const spent = new HttpError(429, 'budget_spent', "Today's AI budget is spent. It resets at midnight UTC.");
+    if ((await spentToday()) >= budgetMicro) throw spent;
     await recaptcha(token, action);
-    if ((await spentToday()) >= config.dailyBudgetUsd * 1e6) {
-      throw new HttpError(429, 'budget_spent', "Today's AI budget is spent. It resets at midnight UTC.");
-    }
-  }
-
-  async function settle(cost: { micro: number }): Promise<number> {
     const day = budgetDay(now());
-    if (cost.micro > 0) {
+    const total = await gcp.addSpend(day, RESERVE_MICRO_USD);
+    if (total > budgetMicro) {
       try {
-        await gcp.addSpend(day, Math.ceil(cost.micro));
+        remember(day, await gcp.addSpend(day, -RESERVE_MICRO_USD));
       } catch (error) {
         log({ event: 'budget_write_error', message: error instanceof Error ? error.message : String(error) });
       }
+      throw spent;
     }
+    remember(day, total);
+    cost.reserved = RESERVE_MICRO_USD;
+    cost.day = day;
+  }
+
+  /** Turn the reservation into what the request really cost; returns the budget left. */
+  async function settle(cost: Cost): Promise<number> {
+    if (cost.reserved <= 0) return 0;
+    const delta = cost.keep ? 0 : Math.ceil(cost.micro) - cost.reserved;
+    cost.reserved = 0;
     try {
-      return budgetLeft(await gcp.spentMicroUsd(day), config.dailyBudgetUsd);
-    } catch {
+      const total = delta === 0 ? await gcp.spentMicroUsd(cost.day) : await gcp.addSpend(cost.day, delta);
+      remember(cost.day, total);
+      return budgetLeft(total, config.dailyBudgetUsd);
+    } catch (error) {
+      log({ event: 'budget_write_error', message: error instanceof Error ? error.message : String(error) });
       return 0;
     }
   }
@@ -168,9 +226,9 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
     }
   }
 
-  async function fix(req: AppRequest, cost: { micro: number }): Promise<FixResponse> {
+  async function fix(req: AppRequest, cost: Cost): Promise<FixResponse> {
     const body = parseFix(parseBody(req));
-    await gate(req.ip, body.recaptcha, 'fix');
+    await gate(req.ip, body.recaptcha, 'fix', cost);
     const { value, note } = await askChecked(
       fixPrompt(body.score, body.errors),
       FIX_SCHEMA,
@@ -180,9 +238,9 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
     return { edits: value, note, budgetLeft: await settle(cost) };
   }
 
-  async function bar(req: AppRequest, cost: { micro: number }): Promise<BarResponse> {
+  async function bar(req: AppRequest, cost: Cost): Promise<BarResponse> {
     const body = parseBar(parseBody(req));
-    await gate(req.ip, body.recaptcha, 'bar');
+    await gate(req.ip, body.recaptcha, 'bar', cost);
     const { value, note } = await askChecked(
       barPrompt(body.score, body.track, body.bar, body.measure, body.action),
       BAR_SCHEMA,
@@ -195,7 +253,7 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
   async function status(): Promise<StatusResponse> {
     let left = 0;
     try {
-      left = budgetLeft(await spentToday(), config.dailyBudgetUsd);
+      left = budgetLeft(await spentTodayCached(), config.dailyBudgetUsd);
     } catch (error) {
       log({ event: 'budget_read_error', message: error instanceof Error ? error.message : String(error) });
     }
@@ -204,7 +262,7 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
 
   return async (req) => {
     const started = now();
-    const cost = { micro: 0 };
+    const cost: Cost = { micro: 0, reserved: 0, day: '', keep: false };
     let res: AppResponse;
     const route = `${req.method} ${req.path}`;
     try {
@@ -218,8 +276,8 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
         log({ event: 'internal_error', message: error instanceof Error ? error.message : String(error) });
         res = json(500, { error: 'upstream', message: 'Something went wrong in the AI proxy.' } satisfies ErrorResponse);
       }
-      // A failed request after a Claude call still spent money.
-      if (cost.micro > 0) await settle(cost);
+      // A failed request after the reservation settles what it really spent.
+      await settle(cost);
       const origin = req.headers.origin;
       if (origin && config.allowedOrigins.includes(origin)) {
         Object.assign(res.headers, corsHeaders(origin));
@@ -237,7 +295,7 @@ export function createApp(deps: Deps): (req: AppRequest) => Promise<AppResponse>
     return res;
   };
 
-  async function handle(req: AppRequest, cost: { micro: number }): Promise<AppResponse> {
+  async function handle(req: AppRequest, cost: Cost): Promise<AppResponse> {
     if (req.path === '/health' && req.method === 'GET') return json(200, { ok: true });
 
     const routes: Record<string, string[]> = { '/v1/status': ['GET'], '/v1/fix': ['POST'], '/v1/bar': ['POST'] };

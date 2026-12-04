@@ -10,6 +10,10 @@ export interface Assessment {
   valid: boolean;
   action: string;
   score: number;
+  /** The hostname of the page the token was made on. */
+  hostname: string;
+  /** Why an invalid token is invalid (reCAPTCHA's code), empty when valid. */
+  invalidReason: string;
 }
 
 export interface IamBinding {
@@ -27,8 +31,8 @@ export interface IamPolicy {
 export interface Gcp {
   /** Micro-dollars spent on `day` (YYYY-MM-DD, UTC); 0 when nothing yet. */
   spentMicroUsd(day: string): Promise<number>;
-  /** Add to `day`'s spend atomically. */
-  addSpend(day: string, microUsd: number): Promise<void>;
+  /** Add to `day`'s spend atomically (a negative amount gives back); returns the new total. */
+  addSpend(day: string, microUsd: number): Promise<number>;
   /** Check a reCAPTCHA token for `expectedAction`. */
   assess(token: string, expectedAction: string): Promise<Assessment>;
   /** The IAM policy of a Cloud Run service. */
@@ -114,7 +118,13 @@ export function realGcp(options: RealGcpOptions): Gcp {
           }],
         },
       });
-      await json('firestore commit', res);
+      const body = await json<{
+        writeResults?: { transformResults?: { integerValue?: string; doubleValue?: number }[] }[];
+      }>('firestore commit', res);
+      const total = body.writeResults?.[0]?.transformResults?.[0];
+      const value = Number(total?.integerValue ?? total?.doubleValue);
+      if (!Number.isFinite(value)) throw new Error('firestore commit: no new total in the answer');
+      return value;
     },
 
     async assess(tokenValue, expectedAction) {
@@ -123,13 +133,16 @@ export function realGcp(options: RealGcpOptions): Gcp {
         body: { event: { token: tokenValue, siteKey: options.recaptchaKey, expectedAction } },
       });
       const body = await json<{
-        tokenProperties?: { valid?: boolean; action?: string };
+        tokenProperties?: { valid?: boolean; action?: string; hostname?: string; invalidReason?: string };
         riskAnalysis?: { score?: number };
       }>('recaptcha assessment', res);
+      const valid = body.tokenProperties?.valid === true;
       return {
-        valid: body.tokenProperties?.valid === true,
+        valid,
         action: body.tokenProperties?.action ?? '',
         score: body.riskAnalysis?.score ?? 0,
+        hostname: body.tokenProperties?.hostname ?? '',
+        invalidReason: valid ? '' : body.tokenProperties?.invalidReason ?? 'unknown',
       };
     },
 
@@ -146,8 +159,11 @@ export function realGcp(options: RealGcpOptions): Gcp {
   };
 }
 
-/** In-memory stand-in: a budget map, reCAPTCHA that always passes, one IAM policy per service. */
-export function fakeGcp(): Gcp & { spend: Map<string, number>; policies: Map<string, IamPolicy> } {
+/**
+ * In-memory stand-in: a budget map, reCAPTCHA that always passes for
+ * `hostname` (give it the studio's), one IAM policy per service.
+ */
+export function fakeGcp(hostname = 'localhost'): Gcp & { spend: Map<string, number>; policies: Map<string, IamPolicy> } {
   const spend = new Map<string, number>();
   const policies = new Map<string, IamPolicy>();
   return {
@@ -157,10 +173,12 @@ export function fakeGcp(): Gcp & { spend: Map<string, number>; policies: Map<str
       return spend.get(day) ?? 0;
     },
     async addSpend(day, microUsd) {
-      spend.set(day, (spend.get(day) ?? 0) + Math.round(microUsd));
+      const total = (spend.get(day) ?? 0) + Math.round(microUsd);
+      spend.set(day, total);
+      return total;
     },
     async assess(_token, expectedAction) {
-      return { valid: true, action: expectedAction, score: 0.9 };
+      return { valid: true, action: expectedAction, score: 0.9, hostname, invalidReason: '' };
     },
     async getServicePolicy(service) {
       return structuredClone(policies.get(service) ?? { bindings: [] });

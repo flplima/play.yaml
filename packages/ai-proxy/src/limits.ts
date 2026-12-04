@@ -107,8 +107,12 @@ export class RateLimiter {
   }
 }
 
-/** The client's IP: the first X-Forwarded-For entry (Cloud Run's front end sets it). */
+/**
+ * The client's IP: the last X-Forwarded-For entry. Cloud Run's front end
+ * appends the address it saw to whatever the client sent, so only the last
+ * entry can be trusted; the ones before it are the client's to make up.
+ */
 export function clientIp(forwardedFor: string | undefined, socketAddress: string | undefined): string {
-  const first = forwardedFor?.split(',')[0]?.trim();
-  return first || socketAddress || 'unknown';
+  const last = forwardedFor?.split(',').pop()?.trim();
+  return last || socketAddress || 'unknown';
 }
