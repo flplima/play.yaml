@@ -2,6 +2,7 @@ export * from './theory';
 export * from './vocabulary';
 export * from './set';
 export * from './tokens';
+export * from './limits';
 export * from './generate';
 export * from './song';
 export * from './yaml';

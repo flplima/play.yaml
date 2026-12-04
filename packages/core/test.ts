@@ -18,6 +18,10 @@ import { alignPerformance, songAlignInput, barAt, AlignInput } from './src/align
 import { notateMeasures, separateVoices } from './src/notate';
 import { SourceRange, YamlError, parseYaml, parseYamlWithSource } from './src/yaml';
 import { CompileError, errorDiagnostic } from './src/diagnostics';
+import {
+  MAX_ARP_OCTAVES, MAX_CHORD_NOTES, MAX_GENERATOR_STEPS, MAX_MEASURE_BEATS, MAX_RAMP_BARS, MAX_SONG_EVENTS,
+  MAX_TRACK_BARS, MAX_WARNINGS,
+} from './src/limits';
 import { EditError, TextEdit, applyEdits, duplicateKey, getValueRange, pathAt, removeKey, reorderKeys, setValue } from './src/edit';
 import { deleteSection, duplicateSection, moveSection, sectionOrder, sectionSpans } from './src/sectionMap';
 import { tempoSegments, beatsToSeconds, secondsToBeats, TempoSegment } from './src/time';
@@ -3389,6 +3393,92 @@ check('moveSection, duplicateSection and deleteSection rewrite the form and say 
   assert.deepStrictEqual(sectionOrder(parseYaml(applyEdits(src, del.edits))), ['intro', 'chorus']);
   assert.throws(() => deleteSection('sections:\n  a:\n    x: { play: ["c"] }\n', 'a'), /only section/);
   assert.throws(() => moveSection('tracks: {}\n', 'a', 0), /no sections/);
+});
+
+console.log('limits:');
+/** The score is refused quickly, with this message, on this line. */
+function refuses(score: string, message: RegExp, line?: number) {
+  const { doc, source } = parseYamlWithSource(score);
+  const started = Date.now();
+  assert.throws(() => compileDoc(doc as SongDoc, { source }), (error: unknown) => {
+    assert.ok(error instanceof CompileError, String(error));
+    assert.match(error.message, message);
+    if (line !== undefined) assert.strictEqual(error.range?.start.line, line, error.message);
+    return true;
+  });
+  assert.ok(Date.now() - started < 900, `took ${Date.now() - started} ms`);
+}
+const bars = new RegExp(`the limit is ${MAX_TRACK_BARS} bars per track`);
+const events = new RegExp(`the limit is ${MAX_SONG_EVENTS} events per song`);
+const ramps = new RegExp(`the limit is ${MAX_RAMP_BARS} bars\\.`);
+const steps = new RegExp(`the limit is ${MAX_GENERATOR_STEPS}\\.`);
+
+check('a huge repeat count is refused on its line', () => {
+  refuses('play:\n  - c\n  - 99999999x: ["1"]\n', /This repeats 99999999 times/, 3);
+  refuses('play:\n  - 99999999x: []\n', bars, 2);
+});
+check('nested repeats are counted as they unroll', () => {
+  refuses('play:\n  - 20000x:\n      - 20000x: "c"\n', bars);
+  refuses('play:\n  - 20000x:\n      - 20000x: []\n', bars);
+});
+check('a repeat at the limit still compiles', () => {
+  const song = compileDoc({ play: [{ [`${MAX_TRACK_BARS}x`]: 'c' }] } as SongDoc);
+  assert.strictEqual(song.tracks[0].timeline.length, MAX_TRACK_BARS);
+});
+check('a huge bar number or wait is refused', () => {
+  refuses('play:\n  - 1000000000: "c"\n', bars, 2);
+  refuses('wait: 1000000000\nplay: c\n', bars, 1);
+  refuses('sections:\n  a:\n    wait: 1000000000\n    x: {play: c}\n', bars, 3);
+});
+check('a huge section loop is refused, and the section map stays small', () => {
+  refuses('sections:\n  a:\n    loop: 1000000000\n    x: {play: c}\n', /This loops 1000000000 times/, 3);
+  refuses('sections:\n  a:\n    loop: 1000000000\n', bars, 3);
+  refuses('sections:\n  a:\n    loop: 15000\n  b:\n    loop: 15000\n', bars);
+  const spans = sectionSpans({ sections: { a: { loop: 1e9, x: { play: ['c'] } } } });
+  assert.strictEqual(spans.length, MAX_TRACK_BARS);
+});
+check('a long ramp is refused on its line', () => {
+  refuses('play:\n  - c ||volume to 100 over 100000000||\n', ramps, 2);
+  refuses('play:\n  - "crescendo over 100000000"\n  - c\n', ramps, 2);
+  refuses('play:\n  - set: "tempo 60 over 100000000"\n  - c\n', ramps);
+});
+check('a huge meter is refused on its line', () => {
+  refuses('measure: 100000000/4\nkit: acoustic\nplay: sd~\n', new RegExp(`limit is ${MAX_MEASURE_BEATS} beats`), 1);
+  refuses('play:\n  - measure: 100000000\n  - c\n', /beats/);
+});
+check('drum rolls and long ramps count against the event limit before they are built', () => {
+  refuses(`measure: ${MAX_MEASURE_BEATS}\nkit: acoustic\nplay: sd${'~'.repeat(5000)}\n`, events, 3);
+  refuses(`measure: ${MAX_MEASURE_BEATS}\nplay: c ||volume to 100 over ${MAX_RAMP_BARS}||\n`, events, 2);
+});
+check('events are counted across the whole song', () => {
+  const bar = 'sd~~~~ sd~~~~ sd~~~~ sd~~~~';
+  refuses(`measure: 64\nkit: acoustic\ntracks:\n${[1, 2, 3, 4].map((n) => `  t${n}:\n    play:\n      - 80x: "${bar}"\n`).join('')}`, events);
+});
+check('huge generators are refused', () => {
+  refuses('play:\n  - spread: {steps: 1000000000, bd: 3}\n', steps, 2);
+  refuses('play:\n  - arp: {chord: Dm7, steps: 1000000000}\n', steps, 2);
+  refuses('play:\n  - walk: {steps: 1000000000}\n', steps, 2);
+  refuses('play:\n  - arp: {chord: Dm7, octaves: 1000000000}\n', new RegExp(`limit is ${MAX_ARP_OCTAVES}`), 2);
+});
+check('a walk with huge moves reflects at once', () => {
+  const bar = expandWalk({ steps: 8, moves: [1e15], span: [0, 1] }, { count: 0 });
+  assert.ok(bar.split(' ').slice(1).every((d) => Number(d) >= 0 && Number(d) <= 1), bar);
+  // The same bounces as one step at a time: 1 + 13 over [0, 4] lands on 2.
+  assert.strictEqual(expandWalk({ steps: 2, start: 1, moves: [13], span: [0, 4] }, { count: 0 }), '1 2');
+  assert.strictEqual(expandWalk({ steps: 2, start: 1, moves: [-13], span: [0, 4] }, { count: 0 }), '1 4');
+  assert.throws(() => expandWalk({ moves: [Infinity] }, { count: 0 }), /finite/);
+});
+check('huge chords, deep brackets and long text are refused', () => {
+  refuses(`play: "[${'c '.repeat(MAX_CHORD_NOTES + 1)}]"\n`, /This chord has/, 1);
+  refuses(`play: "${'['.repeat(5000)}c"\n`, /nest too deep/, 1);
+  refuses(`play: "${'c '.repeat(6000)}"\n`, /This bar is/, 1);
+  refuses(`play:\n  - 20000x: "${'~ '.repeat(200)}"\n`, /characters of bars per song/);
+  refuses(`set: "a${' '.repeat(100000)}b"\nplay: c\n`, /set clause/, 1);
+});
+check('warnings stop piling up', () => {
+  const play = Array.from({ length: 20 }, (_, bar) =>
+    Array.from({ length: 100 }, (_, i) => `x${bar}y${i}`).join(' '));
+  assert.strictEqual(compileDoc({ play }).warnings.length, MAX_WARNINGS);
 });
 
 if (failed.length > 0) {

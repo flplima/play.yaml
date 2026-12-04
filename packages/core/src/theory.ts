@@ -5,6 +5,8 @@
  * everything here answers "what note is that?" rather than "how is it written?"
  */
 
+import { MAX_MEASURE_BEATS } from './limits';
+
 export const DEFAULT_MEASURE = '4/4';
 const DEFAULT_SCALE = 'c major';
 export const DEFAULT_OCTAVE = 4;
@@ -259,14 +261,20 @@ export function midiToName(midi: number): string {
 /** "4/4" | "3/4" | 5 → measure length in quarter-note beats. */
 export function measureToBeats(measure: string | number | undefined): number {
   if (measure == null) measure = DEFAULT_MEASURE;
-  if (typeof measure === 'number') return measure;
+  if (typeof measure === 'number') return checkBeats(measure, measure);
   const m = /^(\d+)\s*\/\s*(\d+)$/.exec(String(measure).trim());
   if (!m) {
     const n = Number(measure);
-    if (Number.isFinite(n) && n > 0) return n;
+    if (Number.isFinite(n) && n > 0) return checkBeats(n, measure);
     throw new Error(`Invalid measure "${measure}" — expected "4/4" or a beat count.`);
   }
-  return parseInt(m[1], 10) * (4 / parseInt(m[2], 10));
+  return checkBeats(parseInt(m[1], 10) * (4 / parseInt(m[2], 10)), measure);
+}
+
+/** A measure too long (or not a number at all) is refused. */
+function checkBeats(beats: number, written: string | number): number {
+  if (beats <= MAX_MEASURE_BEATS) return beats;
+  throw new Error(`The measure "${written}" is too long; the limit is ${MAX_MEASURE_BEATS} beats.`);
 }
 
 /**

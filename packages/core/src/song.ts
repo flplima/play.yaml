@@ -22,6 +22,10 @@ import {
   ArpSpec, DEFAULT_SEED, HumanizeSpec, SpreadSpec, WalkSpec, WalkState,
   expandArp, expandSpread, expandWalk, hash01, normalizeHumanize,
 } from './generate';
+import {
+  Budget, MAX_BAR_CHARS, MAX_CHORD_NOTES, MAX_NESTING, MAX_RAMP_BARS, MAX_TRACK_BARS, MAX_WARNINGS,
+  newBudget, spendChars, spendEvents,
+} from './limits';
 import { SourceRange, YamlSource } from './yaml';
 import { Diagnostic, Origin, Trace, located } from './diagnostics';
 
@@ -501,6 +505,10 @@ interface EmitCtx {
   held?: { events: TimelineEvent[]; span: number } | null;
   /** Tokens that read as nothing, collected rather than thrown. */
   warnings: string[];
+  /** The same messages, to skip repeats quickly. */
+  warned: Set<string>;
+  /** What the whole compile has used, shared by every track. */
+  budget: Budget;
   /** 1-based measure being compiled, so a warning can name it. */
   measureNumber: number;
   /** Traced compile only: where the measure being compiled is written. */
@@ -591,7 +599,8 @@ function noteUnknownToken(ctx: EmitCtx, token: string, kind: 'pitch' | 'drum' | 
     : 'not a note, degree, chord or rest';
   const where = `bar ${ctx.measureNumber}`;
   const message = `${where}: unknown token "${tok}" (${what}) — silent`;
-  if (ctx.warnings.includes(message)) return;
+  if (ctx.warned.has(message) || ctx.warnings.length >= MAX_WARNINGS) return;
+  ctx.warned.add(message);
   ctx.warnings.push(message);
   ctx.warningRanges?.push(ctx.trace?.token(ctx.measureRange, tok) ?? ctx.measureRange);
 }
@@ -649,6 +658,9 @@ function placeToken(token: string, start: number, span: number, ctx: EmitCtx, bo
       const offset = round(n++ * spread);
       placeToken(part, start + offset, span - offset, ctx, boost);
     });
+    if (ctx.events.length - before > MAX_CHORD_NOTES) {
+      throw new Error(`This chord has ${ctx.events.length - before} notes; the limit is ${MAX_CHORD_NOTES}.`);
+    }
     const chord = ctx.events.slice(before);
     // With a `voices` limit, a rolled chord is played the way a bow breaks
     // it: each earlier note releases after the roll moves past the
@@ -710,6 +722,7 @@ function placeToken(token: string, start: number, span: number, ctx: EmitCtx, bo
       // the roll audible on any GM synth and in the .mid export.
       const step = 0.125 / strumMarks;
       const hits = Math.max(2, Math.round(span / step));
+      spendEvents(ctx.budget, hits);
       for (let i = 0; i < hits; i++) {
         const t = hits > 1 ? i / (hits - 1) : 1;
         const at = start + (i * span) / hits;
@@ -725,6 +738,7 @@ function placeToken(token: string, start: number, span: number, ctx: EmitCtx, bo
       ctx.held = { events: [ctx.events[ctx.events.length - 1]], span: span / hits };
       return;
     }
+    spendEvents(ctx.budget, 1);
     const h = humanizeOffsets(ctx, start, spec.note);
     const event: TimelineEvent = {
       time: round(Math.max(0, start + h.dt)),
@@ -769,6 +783,7 @@ function placeToken(token: string, start: number, span: number, ctx: EmitCtx, bo
     ctx.held = null;
     return;
   }
+  spendEvents(ctx.budget, 1);
   const h = humanizeOffsets(ctx, start, midi);
   const event: TimelineEvent = {
     time: round(Math.max(0, start + h.dt)),
@@ -796,6 +811,33 @@ export const GENERATOR_KEYS = ['spread', 'arp', 'walk'] as const;
 /** Expansion state shared across the items of one play list. */
 interface GenState {
   walk: WalkState;
+  /** Entries pushed and repeat passes run so far, against the track limit. */
+  entries: number;
+  passes: number;
+  budget: Budget;
+}
+
+const newGenState = (budget: Budget = newBudget()): GenState =>
+  ({ walk: { count: 0 }, entries: 0, passes: 0, budget });
+
+const tooManyBars = (what: string) => new Error(`${what}; the limit is ${MAX_TRACK_BARS} bars per track.`);
+
+/** An entry costs work even when it is tiny, so it counts as some text too. */
+const ENTRY_COST = 16;
+
+/** Count one expanded entry before it is kept. */
+function countEntry(entry: unknown, gen: GenState, written: boolean): void {
+  if (++gen.entries > MAX_TRACK_BARS) throw tooManyBars(`This play list unrolls to more than ${MAX_TRACK_BARS} entries`);
+  const texts = entry && typeof entry === 'object' ? Object.values(entry).flat() : [entry];
+  let chars = ENTRY_COST;
+  for (const text of texts) {
+    if (typeof text !== 'string') continue;
+    if (written && text.length > MAX_BAR_CHARS) {
+      throw new Error(`This bar is ${text.length} characters long; the limit is ${MAX_BAR_CHARS}.`);
+    }
+    chars += text.length;
+  }
+  spendChars(gen.budget, chars);
 }
 
 /** Expand one generator item to its measure string. */
@@ -834,7 +876,7 @@ function playItems(
   trace?: Trace,
   origins?: (Origin | undefined)[],
 ): (string | PlayDirective)[] {
-  gen ??= { walk: { count: 0 } };
+  gen ??= newGenState();
   const raw = Array.isArray(play) ? play : String(play).split('\n');
   const out: (string | PlayDirective)[] = [];
   for (let i = 0; i < raw.length; i++) {
@@ -852,7 +894,14 @@ function playItems(
             throw located(new Error(`"${key}:" needs the measures to repeat as its value.`), trace?.key(item, key));
           }
           const times = parseInt(match[1], 10);
+          if (times > MAX_TRACK_BARS) {
+            throw located(tooManyBars(`This repeats ${match[1]} times`), trace?.key(item, key));
+          }
           for (let p = 0; p < times; p++) {
+            // Counts the passes of empty repeats too, which add no entries.
+            if (++gen.passes > 2 * MAX_TRACK_BARS) {
+              throw located(tooManyBars('These repeats nest too deep to unroll'), trace?.key(item, key));
+            }
             const innerOrigins: (Origin | undefined)[] | undefined = origins && [];
             const inner = playItems(content as PlayInput, pass * times + p, gen, trace, innerOrigins);
             for (const entry of inner) {
@@ -881,11 +930,14 @@ function playItems(
         const chosen = entries[pick];
         from = { container: entries, key: pick };
         if (typeof chosen === 'string') {
+          countEntry(chosen, gen, true);
           out.push(stripComment(chosen));
         } else if (chosen && typeof chosen === 'object' &&
           Object.keys(chosen).some((k) => (GENERATOR_KEYS as readonly string[]).includes(k))) {
           try {
-            out.push(expandGenerator(chosen, gen));
+            const bar = expandGenerator(chosen, gen);
+            countEntry(bar, gen, false);
+            out.push(bar);
           } catch (error) {
             throw trace ? located(error, trace.place(entries, pick)) : error;
           }
@@ -896,9 +948,12 @@ function playItems(
       }
       if (item && typeof item === 'object' &&
         Object.keys(item).some((k) => (GENERATOR_KEYS as readonly string[]).includes(k))) {
-        out.push(expandGenerator(item as PlayGenerator, gen));
+        const bar = expandGenerator(item as PlayGenerator, gen);
+        countEntry(bar, gen, false);
+        out.push(bar);
         continue;
       }
+      countEntry(item, gen, true);
       out.push(withoutComments(item as string | PlayDirective, trace));
     } catch (error) {
       throw trace ? located(error, trace.place(raw, i)) : error;
@@ -961,6 +1016,7 @@ function measureEntries(play: PlayInput | undefined, trace?: Trace): PlayMeasure
       for (const [key, value] of Object.entries(item)) {
         if (/^\d+$/.test(key) && typeof value === 'string') {
           const target = parseInt(key, 10) - 1;
+          if (target > MAX_TRACK_BARS) throw located(barTooFar(key), trace?.key(item, key));
           if (target >= 0) m = target;
           push(value);
         }
@@ -971,6 +1027,8 @@ function measureEntries(play: PlayInput | undefined, trace?: Trace): PlayMeasure
   }
   return out;
 }
+
+const barTooFar = (bar: string | number) => tooManyBars(`Bar ${bar} is too far into the song`);
 
 export interface PlayResult {
   timeline: TimelineEvent[];
@@ -1008,6 +1066,8 @@ export function parsePlayFull(
   trace?: Trace,
   /** Where the whole play value is written: the range for what can't be placed more closely. */
   playRange?: SourceRange,
+  /** Shared by the tracks of a song, so the limits are per song. */
+  budget: Budget = newBudget(),
 ): PlayResult {
   const written = options.written === true;
   let measureBeats = measureToBeats(props.measure);
@@ -1032,6 +1092,8 @@ export function parsePlayFull(
     strumTail: props.strumTail,
     rubato: written ? 0 : props.rubato ?? worded.rubato ?? 0,
     warnings: [],
+    warned: new Set(),
+    budget,
     measureNumber: 1,
     warningRanges: trace ? [] : undefined,
     trace,
@@ -1044,6 +1106,7 @@ export function parsePlayFull(
   // in for the key: an `==Dm7==` token moves it without changing the signature.
   let keyText = props.scale ?? 'c major';
   let meterText = notatedMeterText(props.measure ?? DEFAULT_MEASURE);
+  spendEvents(budget, opening.length);
   const controls: ControlEvent[] = [];
   const tempos: TempoEvent[] = [];
   /** Last value emitted per CC, so a drift knows where it starts. */
@@ -1058,19 +1121,24 @@ export function parsePlayFull(
     : undefined;
   const exprValue = (velocity: number) =>
     Math.round(controlValue(exprSpec!, clampVelocity(velocity) / 127));
-  const emitExpression = (at: number, velocity: number) => {
+  const pushExpression = (at: number, velocity: number) => {
     if (exprSpec) controls.push({ time: round(at), cc: exprSpec.cc, value: exprValue(velocity) });
+  };
+  const emitExpression = (at: number, velocity: number) => {
+    if (exprSpec) spendEvents(budget, 1);
+    pushExpression(at, velocity);
   };
   /** A glide as a staircase, one step per eighth note: [beat, progress 0..1]. */
   const rampSteps = (fromBeat: number, toBeat: number): [number, number][] => {
     const steps = Math.max(1, Math.ceil((toBeat - fromBeat) * 2));
+    spendEvents(budget, steps); // one event per step, counted before they exist
     const out: [number, number][] = [];
     for (let s = 1; s <= steps; s++) out.push([fromBeat + (toBeat - fromBeat) * (s / steps), s / steps]);
     return out;
   };
   const emitExpressionRamp = (fromBeat: number, toBeat: number, from: number, to: number) => {
     if (!exprSpec || toBeat <= fromBeat) return;
-    for (const [beat, t] of rampSteps(fromBeat, toBeat)) emitExpression(beat, from + (to - from) * t);
+    for (const [beat, t] of rampSteps(fromBeat, toBeat)) pushExpression(beat, from + (to - from) * t);
   };
 
   /*
@@ -1089,6 +1157,7 @@ export function parsePlayFull(
     const up = Math.round(controlValue(spec, 0));
     const step = pedalPattern.unit === 'beat' ? 1 : span;
     for (let offset = 0; offset < span - 1e-9; offset += step) {
+      spendEvents(budget, 2);
       const at = start + offset;
       const width = Math.min(step, span - offset);
       if (pedalPattern.style === 'legato') {
@@ -1108,6 +1177,7 @@ export function parsePlayFull(
 
   const setTempo = (bpm: number, overMeasures: number, at: number) => {
     runningTempo = bpm;
+    spendEvents(budget, 1);
     tempos.push({
       time: round(at),
       bpm: round(bpm),
@@ -1116,12 +1186,20 @@ export function parsePlayFull(
   };
 
   const applyPatch = (patch: SetPatch, at: number) => {
+    for (const ramp of [patch.velocityRamp, patch.tempo, ...(patch.ccRamps ?? [])]) {
+      if (ramp && ramp.overMeasures > MAX_RAMP_BARS) {
+        throw new Error(`This ramps over ${ramp.overMeasures} bars; the limit is ${MAX_RAMP_BARS} bars.`);
+      }
+    }
     if (patch.pedal !== undefined) {
       pedalPattern = patch.pedal;
       // Stopping means the dampers come down now, not at the next barline.
       if (!patch.pedal) {
         const spec = pedalSpec();
-        if (spec) controls.push({ time: round(at), cc: spec.cc, value: Math.round(controlValue(spec, 0)) });
+        if (spec) {
+          spendEvents(budget, 1);
+          controls.push({ time: round(at), cc: spec.cc, value: Math.round(controlValue(spec, 0)) });
+        }
       }
     }
     if (patch.scale) ctx.scale = parseScale(patch.scale);
@@ -1174,6 +1252,7 @@ export function parsePlayFull(
       setTempo(target, patch.tempo.overMeasures, at);
     }
 
+    spendEvents(budget, patch.ccs?.length ?? 0);
     for (const c of patch.ccs ?? []) {
       controls.push({ time: round(at), cc: c.cc, value: c.value });
       lastCc.set(c.cc, c.value);
@@ -1221,6 +1300,7 @@ export function parsePlayFull(
       applySet(measure, beat);
       return;
     }
+    checkNesting(measure);
     const tokens = splitTopLevel(measure);
     const noteTokens = tokens.filter((t) => !isMarkToken(t));
     if (noteTokens.length === 0) {
@@ -1231,6 +1311,7 @@ export function parsePlayFull(
       }
       return;
     }
+    if (m >= MAX_TRACK_BARS) throw barTooFar(m + 1);
     const slots = divideByWeight(noteTokens, measureBeats);
     const firstEvent = ctx.events.length; // where this measure's notes begin
     let pos = 0; // beats consumed within the measure
@@ -1271,6 +1352,7 @@ export function parsePlayFull(
 
   const jumpTo = (target: number) => {
     if (target === m) return;
+    if (target > MAX_TRACK_BARS) throw barTooFar(target + 1);
     beat = round(beat + (target - m) * measureBeats);
     m = target;
   };
@@ -1289,7 +1371,13 @@ export function parsePlayFull(
   };
 
   const origins: (Origin | undefined)[] | undefined = trace && [];
-  const items = playItems(play, 0, undefined, trace, origins);
+  let items: (string | PlayDirective)[];
+  try {
+    items = playItems(play, 0, newGenState(budget), trace, origins);
+  } catch (error) {
+    // A `play: |` block has no per-line places: point at the whole block.
+    throw trace ? located(error, playRange) : error;
+  }
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const origin = origins?.[i];
@@ -1310,7 +1398,11 @@ export function parsePlayFull(
       for (const [key, value] of Object.entries(item)) {
         if (/^\d+$/.test(key) && typeof value === 'string') {
           const target = parseInt(key, 10) - 1;
-          if (target >= 0) jumpTo(target); // numbered measure: jump to its slot
+          try {
+            if (target >= 0) jumpTo(target); // numbered measure: jump to its slot
+          } catch (error) {
+            throw trace ? located(error, trace.key(item, key)) : error;
+          }
           compileAt(value, trace && measureRange(trace.place(item, key), value));
         }
       }
@@ -1349,15 +1441,19 @@ export function parsePlayFull(
     const exprEvents = controls
       .filter((c) => c.cc === exprSpec.cc)
       .sort((a, b) => a.time - b.time);
-    /** The expression the score has called for at this beat. */
-    const exprAt = (beat: number): number | null => {
-      let value: number | null = null;
-      for (const e of exprEvents) {
-        if (e.time > beat + 1e-9) break;
-        value = e.value;
+    /** How many expression events sit at or before this beat. */
+    const countUpTo = (beat: number): number => {
+      let lo = 0;
+      let hi = exprEvents.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (exprEvents[mid].time > beat + 1e-9) hi = mid;
+        else lo = mid + 1;
       }
-      return value;
+      return lo;
     };
+    /** The expression the score has called for at this beat. */
+    const exprAt = (beat: number): number | null => exprEvents[countUpTo(beat) - 1]?.value ?? null;
     const added: ControlEvent[] = [];
 
     // Walk the sounding span: a pause opens where nothing is left ringing and
@@ -1382,6 +1478,7 @@ export function parsePlayFull(
         // Fine enough that the fall reads as a bow slowing rather than a
         // staircase: a half-beat release at 4 steps/beat is two values.
         const steps = Math.max(4, Math.ceil((soundingUntil - start) * 16));
+        spendEvents(budget, steps + 1);
         for (let s = 1; s <= steps; s++) {
           const t = s / steps;
           added.push({
@@ -1392,14 +1489,14 @@ export function parsePlayFull(
         }
         // Put the bow back for the next phrase — unless the score itself has
         // something to say at the entry, in which case that wins.
-        const spoken = exprEvents.some((e) => e.time > soundingUntil + 1e-9 && e.time <= nextOnset + 1e-9);
+        const spoken = countUpTo(nextOnset) > countUpTo(soundingUntil);
         if (nextOnset !== Infinity && !spoken) {
           added.push({ time: round(nextOnset), cc: exprSpec.cc, value: held });
         }
       }
       i = j;
     }
-    controls.push(...added);
+    for (const event of added) controls.push(event);
   }
 
   controls.sort((a, b) => a.time - b.time);
@@ -1421,6 +1518,16 @@ export function parsePlayFull(
   }
   if (written) result.bars = bars;
   return result;
+}
+
+/** Refuse brackets nested too deep to read. */
+function checkNesting(measure: string): void {
+  let depth = 0;
+  for (const ch of measure) {
+    if (ch === '[' || ch === '{') {
+      if (++depth > MAX_NESTING) throw new Error(`These brackets nest too deep; the limit is ${MAX_NESTING}.`);
+    } else if (ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+  }
 }
 
 /**
@@ -1544,6 +1651,9 @@ export function expandSections(
 
   let cursor = 0; // absolute bar (0-based) where the next section starts
   let loopStartBar: number | null = null;
+  /** Section passes written so far, and the text they unroll to. */
+  let passes = 0;
+  const budget = newBudget();
 
   const sectionTracks = (name: string, section: SectionNode): [string, SectionTrack][] =>
     Object.entries(section)
@@ -1566,12 +1676,23 @@ export function expandSections(
 
   /** Write one pass of a section into every participating track's list. */
   const emit = (name: string, section: SectionNode, withWaits: boolean, pass = 0) => {
+    const tooLong = () => located(tooManyBars('These sections add up to too many bars'), trace?.key(doc.sections, name));
+    if (++passes > MAX_TRACK_BARS) throw tooLong();
     const sectionWait = withWaits ? Math.max(0, section.wait ?? 0) : 0;
     const tracks = sectionTracks(name, section);
+    for (const holder of [section, ...tracks.map(([, node]) => node)]) {
+      if ((holder.wait as number) > MAX_TRACK_BARS) {
+        throw located(tooManyBars(`This waits ${holder.wait} bars`), trace?.key(holder, 'wait'));
+      }
+    }
     let length = 0;
     for (const [, node] of tracks) {
       const wait = sectionWait + (withWaits ? Math.max(0, node.wait ?? 0) : 0);
-      length = Math.max(length, wait + measureSpan(node.play, trace));
+      try {
+        length = Math.max(length, wait + measureSpan(node.play, trace));
+      } catch (error) {
+        throw located(error, trace?.place(node, 'play'));
+      }
     }
     for (const [trackName, node] of tracks) {
       const list = listFor(trackName);
@@ -1591,7 +1712,7 @@ export function expandSections(
 
       let rel = 0; // section-relative bar of the next plain measure string
       const origins: (Origin | undefined)[] | undefined = trace && [];
-      const items = playItems(node.play ?? [], pass, undefined, trace, origins);
+      const items = playItems(node.play ?? [], pass, newGenState(budget), trace, origins);
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         if (item && typeof item === 'object') {
@@ -1620,8 +1741,10 @@ export function expandSections(
         list.push(entry);
         if (occupiesBar(text)) rel++;
       }
+      if (list.length > MAX_TRACK_BARS) throw tooLong();
     }
     cursor += length;
+    if (cursor > MAX_TRACK_BARS) throw tooLong();
   };
 
   const entries = Object.entries(doc.sections);
@@ -1640,6 +1763,9 @@ export function expandSections(
       ), trace?.key(doc.sections, name));
     }
     const times = loop === false ? 1 : Math.max(0, Math.floor(loop));
+    if (times > MAX_TRACK_BARS) {
+      throw located(tooManyBars(`This loops ${times} times`), trace?.key(section, 'loop'));
+    }
     for (let pass = 0; pass < times; pass++) emit(name, section, pass === 0, pass);
   }
   if (cycle.length) {
@@ -1818,6 +1944,14 @@ function effectiveProps(
       throw trace ? located(error, trace.place(node, key)) : error;
     }
   }
+  // Checked here so a bad meter is reported on its own line.
+  if (node.measure !== undefined) {
+    try {
+      measureToBeats(node.measure);
+    } catch (error) {
+      throw trace ? located(error, trace.place(node, 'measure')) : error;
+    }
+  }
   let props: TrackProps = { ...inherited };
   for (const key of INHERITED) {
     if (node[key] !== undefined) (props as Record<string, unknown>)[key] = node[key];
@@ -1867,6 +2001,7 @@ function waitBars(value: unknown, where: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
     throw new Error(`${where}: "wait:" takes a whole number of bars, not ${JSON.stringify(value)}.`);
   }
+  if (value > MAX_TRACK_BARS) throw tooManyBars(`${where}: this waits ${value} bars`);
   return value;
 }
 
@@ -1927,10 +2062,13 @@ export function compileDoc(doc: SongDoc, options: CompileOptions = {}): Compiled
 
   const tracks: CompiledTrack[] = [];
   const warnings: string[] = [];
+  const warned = new Set<string>();
+  const budget = newBudget();
   /** Traced compile: the range of each warning, by its message. */
   const warningRanges = new Map<string, SourceRange | undefined>();
   const warn = (message: string, range: SourceRange | undefined) => {
-    if (warnings.includes(message)) return;
+    if (warned.has(message) || warnings.length >= MAX_WARNINGS) return;
+    warned.add(message);
     warnings.push(message);
     if (trace) warningRanges.set(message, range);
   };
@@ -1962,12 +2100,12 @@ export function compileDoc(doc: SongDoc, options: CompileOptions = {}): Compiled
 
     if (node.play != null) {
       const { timeline, controls, tempos, lengthBeats: trackBeats, warnings: trackWarnings, bars, diagnostics } =
-        parsePlayFull(delayPlay(node.play, wait, trace), props, opening, options, trace, trace?.place(node, 'play'));
+        parsePlayFull(delayPlay(node.play, wait, trace), props, opening, options, trace, trace?.place(node, 'play'), budget);
       trackWarnings.forEach((w, k) => warn(`${name}: ${w}`, diagnostics?.[k].range));
       lengthBeats = Math.max(lengthBeats, trackBeats);
       const preset = props.preset ?? DEFAULT_PRESET;
       // Tempo belongs to the song, not a voice — merge every track's changes.
-      tempoMap.push(...tempos);
+      for (const tempo of tempos) tempoMap.push(tempo);
       // Kit tracks live on the GM percussion channel and take no program
       // change; melodic auto-assign skips it so a large score never leaks
       // notes onto the drums.

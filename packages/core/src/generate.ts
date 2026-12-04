@@ -12,6 +12,19 @@
  */
 
 import { chordToScale, degreeToMidi, letterSpelling, midiToName, noteToMidi, parseScale } from './theory';
+import { MAX_ARP_OCTAVES, MAX_CHORD_NOTES, MAX_GENERATOR_STEPS } from './limits';
+
+function checkSteps(kind: string, steps: number): void {
+  if (steps > MAX_GENERATOR_STEPS) {
+    throw new Error(`"${kind}:" asks for ${steps} steps; the limit is ${MAX_GENERATOR_STEPS}.`);
+  }
+}
+
+function checkList(kind: string, key: string, count: number): void {
+  if (count > MAX_CHORD_NOTES) {
+    throw new Error(`"${kind}:" has ${count} ${key}; the limit is ${MAX_CHORD_NOTES}.`);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Seeded determinism
@@ -76,7 +89,9 @@ export function expandSpread(spec: SpreadSpec): string {
   if (!Number.isInteger(steps) || steps < 1) {
     throw new Error('"spread:" needs "steps:" — the grid size, a positive whole number.');
   }
+  checkSteps('spread', steps);
   const layers = Object.entries(spec).filter(([key]) => key !== 'steps');
+  checkList('spread', 'layers', layers.length);
   if (layers.length === 0) {
     throw new Error('"spread:" needs at least one layer — a token with its pulse count, e.g. {steps: 8, bd: 3}.');
   }
@@ -131,6 +146,12 @@ export function expandArp(spec: ArpSpec): string {
   const steps = spec.steps ?? 8;
   if (!Number.isInteger(steps) || steps < 1) {
     throw new Error('"arp:" — "steps:" must be a positive whole number.');
+  }
+  checkSteps('arp', steps);
+  checkList('arp', 'notes', spec.notes?.length ?? 0);
+  checkList('arp', 'tones', spec.tones?.length ?? 0);
+  if ((spec.octaves ?? 1) > MAX_ARP_OCTAVES) {
+    throw new Error(`"arp:" spans ${spec.octaves} octaves; the limit is ${MAX_ARP_OCTAVES}.`);
   }
   const mode = spec.mode ?? 'up';
   if (!(ARP_MODES as readonly string[]).includes(mode)) {
@@ -250,7 +271,9 @@ export function expandWalk(spec: WalkSpec, state: WalkState): string {
   if (!Number.isInteger(steps) || steps < 1) {
     throw new Error('"walk:" — "steps:" must be a positive whole number.');
   }
+  checkSteps('walk', steps);
   const moves = spec.moves ?? [-2, -1, 1, 2];
+  checkList('walk', 'moves', moves.length);
   const weights = spec.weights ?? moves.map(() => 1);
   if (moves.length === 0 || weights.length !== moves.length) {
     throw new Error('"walk:" — "weights:" must pair one weight with each entry of "moves:".');
@@ -274,16 +297,24 @@ export function expandWalk(spec: WalkSpec, state: WalkState): string {
         if (r < 0) { move = moves[k]; break; }
       }
       current += move;
-      // Reflect off the span's edges.
-      while (current < min || current > max) {
-        if (current > max) current = 2 * max - current;
-        if (current < min) current = 2 * min - current;
-      }
+      if (current < min || current > max) current = reflect(current, min, max);
     }
     out.push(String(current));
   }
   state.degree = current;
   return out.join(' ');
+}
+
+/**
+ * Bounce a value off the span's edges until it lands inside. The bouncing
+ * repeats every two widths, so one remainder does it, however far it went.
+ */
+function reflect(value: number, min: number, max: number): number {
+  const width = max - min;
+  const offset = (((value - min) % (2 * width)) + 2 * width) % (2 * width);
+  const out = min + (offset > width ? 2 * width - offset : offset);
+  if (!Number.isFinite(out)) throw new Error('"walk:" needs finite numbers in "start:", "moves:" and "span:".');
+  return out;
 }
 
 /** The parameters each generator reads (`spread:` also takes one key per token). */
