@@ -14,6 +14,7 @@ import {
   PEDAL_PATTERNS, PedalPattern, RUBATO_TERMS, TEMPO_GRADUAL, TEMPO_MARKS, TEMPO_RELATIVE,
   controlValue, resolveControl,
 } from './vocabulary';
+import { MAX_CLAUSE_CHARS } from './limits';
 
 export interface SetPatch {
   /**
@@ -146,6 +147,10 @@ export function parseSet(
   };
 
   for (const clause of clauses) {
+    // No real clause is this long, and the patterns below slow down on one.
+    if (clause.length > MAX_CLAUSE_CHARS) {
+      throw new Error(`This set clause is ${clause.length} characters long; the limit is ${MAX_CLAUSE_CHARS}.`);
+    }
 
     const oct = /^oct(?:ave)?\s+(up|down|-?\d+)$/i.exec(clause);
     if (oct) {

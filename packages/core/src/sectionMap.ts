@@ -7,6 +7,7 @@ import { playMeasureEntries } from './song';
 import type { PlayInput } from './song';
 import { duplicateKey, EditError, removeKey, reorderKeys } from './edit';
 import type { TextEdit } from './edit';
+import { MAX_TRACK_BARS } from './limits';
 import { parseYaml } from './yaml';
 
 /** One part of a section pass: a track and the bar it enters on. */
@@ -43,7 +44,8 @@ const isMap = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 
 /** A wait as expandSections reads it: a number, floored at 0. Anything else counts as none. */
-const waitOf = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0);
+const waitOf = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.min(MAX_TRACK_BARS, Math.max(0, value)) : 0;
 
 /** Bars a play list spans, numbered bars included (song.ts `measureSpan`). */
 function measureSpan(play: unknown): number {
@@ -66,6 +68,13 @@ export function sectionSpans(doc: unknown): SectionSpan[] {
   if (!isMap(doc) || !isMap(doc.sections)) return [];
   const spans: SectionSpan[] = [];
   let cursor = 0;
+  /** A play list is measured once, however many passes play it. */
+  const lengths = new Map<unknown, number>();
+  const lengthOf = (play: unknown): number => {
+    let length = lengths.get(play);
+    if (length === undefined) lengths.set(play, (length = measureSpan(play)));
+    return length;
+  };
 
   const emit = (name: string, section: Record<string, unknown>, withWaits: boolean, pass: number, forever: boolean) => {
     const sectionWait = withWaits ? waitOf(section.wait) : 0;
@@ -75,7 +84,7 @@ export function sectionSpans(doc: unknown): SectionSpan[] {
       if (SECTION_KEYS.has(track) || !isMap(node)) continue;
       const own = waitOf(node.wait);
       const wait = sectionWait + (withWaits ? own : 0);
-      length = Math.max(length, wait + measureSpan(node.play));
+      length = Math.max(length, wait + lengthOf(node.play));
       parts.push({ track, startBar: cursor + wait, wait: own });
     }
     spans.push({ name, startBar: cursor, bars: length, pass, waited: withWaits, forever, loopStart: false, parts });
@@ -92,7 +101,10 @@ export function sectionSpans(doc: unknown): SectionSpan[] {
     }
     if (cycle.length) break; // the compiler refuses a section after the forever tail
     const times = loop === false ? 1 : typeof loop === 'number' ? Math.max(0, Math.floor(loop)) : 1;
-    for (let pass = 0; pass < times; pass++) emit(name, section, pass === 0, pass, false);
+    // A score past the limit won't compile: stop listing passes there.
+    for (let pass = 0; pass < times && spans.length < MAX_TRACK_BARS; pass++) {
+      emit(name, section, pass === 0, pass, false);
+    }
   }
   if (cycle.length) {
     // Waits in the tail play once, in a pass of their own before the loop point.
